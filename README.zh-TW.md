@@ -12,6 +12,19 @@
 
 ---
 
+## Morphe 自動更新訂閱網址
+
+將以下網址加入 **Morphe Manager**，即可於 App 內自動偵測並更新 `.mpp` 修補套件：
+
+```text
+https://github.com/hmy0901/GPhotos-MediaScanner/releases/latest/download/patches-bundle.json
+```
+
+1. 開啟 **Morphe Manager** → **設定（Settings）** → **修補程式來源（Patch Sources）**。
+2. 貼上上方訂閱網址即可自動取得並更新 `GPhotos-MediaScanner`。
+
+---
+
 ## 核心功能
 
 - **獨立檔案系統與 SAF 探索**：自動掃描 `DCIM`、`Pictures`、`Movies`、次要／USB／SD 外接磁碟區（透過 `StorageManager` 與 FYT UIS7862 常見路徑 `/storage/sdcard1`、`/storage/usb0`、`/storage/usb1`、`/storage/usbotg`）、應用程式外部媒體目錄、使用者自訂掃描路徑，以及 Storage Access Framework（SAF）已授權的目錄樹。
@@ -50,11 +63,11 @@
 
 > **重要聲明**：本儲存庫不包含亦不重新散佈任何專有 Google 相簿 APK、私密簽章金鑰或 MicroG 執行檔。請從合法管道取得 Google 相簿 APK 並於本機進行修補。
 
-1. 前往 [`v1.0.0-beta.1` GitHub 搶先測試版發佈頁面](../../releases/tag/v1.0.0-beta.1)（或本儲存庫 `release/` 目錄）下載 **`patches-1.0.0.mpp`** 與 **`SHA256SUMS.txt`**，並核對 SHA-256：
+1. **訂閱 Morphe 自動更新來源**（推薦）：將 `https://github.com/hmy0901/GPhotos-MediaScanner/releases/latest/download/patches-bundle.json` 貼入 **Morphe Manager**（`Settings` → `Patch Sources`），**或**從 [`v1.1.0` GitHub 發佈頁面](https://github.com/hmy0901/GPhotos-MediaScanner/releases/tag/v1.1.0) 手動下載 **`patches-1.1.0.mpp`** 與 **`SHA256SUMS-v1.1.0.txt`** 並核對 SHA-256：
    ```text
-   1a01459b8d9ceaade9ce3303269984588dcc6f9173b39dbbff4c3fe80024478e  patches-1.0.0.mpp
+   0bee20cdd59fd048b206152e13dd171eb5344f27a3eb265bfde4d2b1f7436c1e  patches-1.1.0.mpp
    ```
-2. 在 **Morphe Manager**（或 Morphe Patcher CLI）中匯入 `patches-1.0.0.mpp`（可同時搭配 [`rushiranpise/morphe-patches`](https://github.com/rushiranpise/morphe-patches)）。
+2. 可於 **Morphe Manager** 中同時匯入 [`rushiranpise/morphe-patches`](https://github.com/rushiranpise/morphe-patches) 以啟用完整修補組合。
 3. 選取支援的 Google 相簿 APK（支援原始 `com.google.android.apps.photos` 或已修補的 `app.morphe.android.apps.photos`），勾選 **`Independent media scanner`** 並執行修補與安裝。
 4. 授予儲存空間權限（Android 10 僅需標準儲存空間權限 `READ_EXTERNAL_STORAGE`；Android 13+ 授予相片和影片權限；Android 11+ 若系統 FUSE 隱藏未索引檔案，可額外授予「所有檔案存取權」或透過 SAF 授權目錄）。
 5. 若使用免 Root 更名共存版（`app.morphe.android.apps.photos`），請安裝 MicroG / GmsCore（`app.revanced.android.gms`）以登入 Google 帳號並啟用雲端備份。

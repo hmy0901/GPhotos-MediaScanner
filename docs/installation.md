@@ -26,17 +26,20 @@ On **FYT L6315 UIS7862 Android 10 head units**, removable USB/SD drives, dashcam
 
 ## 3. Installation Steps (Morphe Manager)
 
-1. **Download & Verify the Patch Bundle**:
-   - Download `patches-1.0.0.mpp` and `SHA256SUMS.txt` from the GitHub Releases page (`v1.0.0-beta.1`).
-   - Verify the SHA-256 checksum matches:
+1. **Subscribe via Morphe Auto-Update Source (Recommended) or Download Manually**:
+   - **Auto-Update URL** (paste into **Morphe Manager** → **Settings** → **Patch Sources**):
      ```text
-     1a01459b8d9ceaade9ce3303269984588dcc6f9173b39dbbff4c3fe80024478e  patches-1.0.0.mpp
+     https://github.com/hmy0901/GPhotos-MediaScanner/releases/latest/download/patches-bundle.json
+     ```
+   - Or download `patches-1.1.0.mpp` and `SHA256SUMS-v1.1.0.txt` manually from the [GitHub Releases page (`v1.1.0`)](https://github.com/hmy0901/GPhotos-MediaScanner/releases/tag/v1.1.0) and verify the SHA-256 checksum matches:
+     ```text
+     0bee20cdd59fd048b206152e13dd171eb5344f27a3eb265bfde4d2b1f7436c1e  patches-1.1.0.mpp
      ```
 2. **Obtain a Legitimate Google Photos APK**:
-   - Verified versions: `7.92.0.977185651` (`52372370`), `7.96.0.996044120` (`52514927`), target-aligned `7.98.0.1001971222` (`52589059`), or another compatible `7.x` APK.
+   - Primary verified baseline: `7.92.0.977185651` (`7.92.x`, versionCode `52372370`); also verified on `7.96.0.996044120` (`52514927`). Starting in `v1.1.0`, the patch is version-agnostic (`version = null`).
    - Supports patching both an unpatched `com.google.android.apps.photos` APK (combined with `rushiranpise/morphe-patches`) and an already-patched `app.morphe.android.apps.photos` APK.
-3. **Import `patches-1.0.0.mpp`**:
-   - Open Morphe Manager -> Patch Sources / Bundles -> import `patches-1.0.0.mpp` (optionally alongside `rushiranpise/morphe-patches`).
+3. **Import / Enable `GPhotos-MediaScanner`**:
+   - Ensure the `GPhotos-MediaScanner` source is active in Morphe Manager (optionally alongside `rushiranpise/morphe-patches`).
 4. **Select Patches & Patch APK**:
    - Select your Google Photos APK and ensure **`Independent media scanner`** is enabled (along with your desired `rushiranpise` patches such as `Fix DCIM folder classification`, `Enable DCIM folders backup control`, `GmsCore support`, `Spoof features`, and `Change package name`).
    - Patch and install the resulting APK. When package renaming is enabled (`app.morphe.android.apps.photos`), it installs safely side-by-side without modifying stock `com.google.android.apps.photos` or its data.

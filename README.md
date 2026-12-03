@@ -12,6 +12,19 @@ An independent local media scanner patch bundle (`.mpp`, compatible with Morphe)
 
 ---
 
+## Morphe Auto-Update Source
+
+Add this URL in **Morphe Manager** to receive automatic in-app `.mpp` updates:
+
+```text
+https://github.com/hmy0901/GPhotos-MediaScanner/releases/latest/download/patches-bundle.json
+```
+
+1. Open **Morphe Manager** → **Settings** → **Patch Sources**.
+2. Paste the URL above to subscribe and fetch `GPhotos-MediaScanner` automatically.
+
+---
+
 ## Key Capabilities
 
 - **Independent Filesystem & SAF Discovery**: Traverses `DCIM`, `Pictures`, `Movies`, secondary/USB/SD storage volumes (`StorageManager` + FYT UIS7862 paths `/storage/sdcard1`, `/storage/usb0`, `/storage/usb1`, `/storage/usbotg`), app external media directories, user-configured scan roots, and Storage Access Framework (SAF) persisted document trees.
@@ -50,11 +63,11 @@ An independent local media scanner patch bundle (`.mpp`, compatible with Morphe)
 
 > **Important**: No proprietary Google Photos APKs, private signing keys, or MicroG binaries are redistributed in this repository. Obtain your Google Photos APK from a legitimate source and patch it locally.
 
-1. Download **`patches-1.0.0.mpp`** and **`SHA256SUMS.txt`** from the [`v1.0.0-beta.1` GitHub Pre-Release](../../releases/tag/v1.0.0-beta.1) (or `release/` in this repository) and verify its SHA-256:
+1. **Subscribe via Morphe Auto-Update Source** (recommended): Paste `https://github.com/hmy0901/GPhotos-MediaScanner/releases/latest/download/patches-bundle.json` into **Morphe Manager** (`Settings` → `Patch Sources`), **or** download `patches-1.1.0.mpp` and `SHA256SUMS-v1.1.0.txt` manually from the [`v1.1.0` GitHub Release](https://github.com/hmy0901/GPhotos-MediaScanner/releases/tag/v1.1.0) and verify SHA-256:
    ```text
-   1a01459b8d9ceaade9ce3303269984588dcc6f9173b39dbbff4c3fe80024478e  patches-1.0.0.mpp
+   0bee20cdd59fd048b206152e13dd171eb5344f27a3eb265bfde4d2b1f7436c1e  patches-1.1.0.mpp
    ```
-2. Load `patches-1.0.0.mpp` in **Morphe Manager** (or Morphe Patcher CLI), optionally alongside [`rushiranpise/morphe-patches`](https://github.com/rushiranpise/morphe-patches).
+2. Optionally load [`rushiranpise/morphe-patches`](https://github.com/rushiranpise/morphe-patches) alongside `GPhotos-MediaScanner` in Morphe Manager.
 3. Select a supported Google Photos APK (`com.google.android.apps.photos` or already-patched `app.morphe.android.apps.photos`), enable **`Independent media scanner`**, patch, and install.
 4. Grant standard Storage permission (`READ_EXTERNAL_STORAGE` on Android 10; `READ_MEDIA_IMAGES` / `READ_MEDIA_VIDEO` on Android 13+; optional All Files Access or SAF tree grant on Android 11+ if FUSE hides unindexed files).
 5. For non-root renamed installations (`app.morphe.android.apps.photos`), install MicroG / GmsCore (`app.revanced.android.gms`) for Google account sign-in and cloud backup.

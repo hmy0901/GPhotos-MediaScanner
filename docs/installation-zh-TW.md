@@ -30,14 +30,18 @@
 
 ## 3. 安裝步驟（使用 Morphe Manager）
 
-1. **準備檔案與驗證雜湊值**：
-   - 從本專案 GitHub Releases（`v1.0.0-beta.1`）或 `release/` 下載 `patches-1.0.0.mpp` 與 `SHA256SUMS.txt`，並確認 SHA-256 一致：
+1. **訂閱自動更新來源（推薦）或手動下載檔案**：
+   - **Morphe 自動更新訂閱網址**（貼入 **Morphe Manager** → **Settings** → **Patch Sources**）：
      ```text
-     1a01459b8d9ceaade9ce3303269984588dcc6f9173b39dbbff4c3fe80024478e  patches-1.0.0.mpp
+     https://github.com/hmy0901/GPhotos-MediaScanner/releases/latest/download/patches-bundle.json
      ```
-   - 從合法管道準備 Google 相簿 APK（已驗證版本：`7.92.0.977185651`、`7.96.0.996044120`、對齊目標 `7.98.0.1001971222` 或其他相容 7.x 版本）。本儲存庫不散佈專有 APK。
-2. **匯入修補程式套件（`.mpp`）**：
-   - 開啟 **Morphe Manager**，在修補程式來源（Sources / Bundles）匯入本機的 `patches-1.0.0.mpp`（可同時匯入 `rushiranpise/morphe-patches`）。
+   - 或從 [GitHub Releases (`v1.1.0`)](https://github.com/hmy0901/GPhotos-MediaScanner/releases/tag/v1.1.0) 手動下載 `patches-1.1.0.mpp` 與 `SHA256SUMS-v1.1.0.txt`，並確認 SHA-256 一致：
+     ```text
+     0bee20cdd59fd048b206152e13dd171eb5344f27a3eb265bfde4d2b1f7436c1e  patches-1.1.0.mpp
+     ```
+   - 從合法管道準備 Google 相簿 APK（主要驗證基準版本：`7.92.0.977185651` / `7.92.x`，同時支援 `7.96.0.996044120`；`v1.1.0+` 不限版本鎖定）。本儲存庫不散佈專有 APK。
+2. **確認修補程式來源**：
+   - 開啟 **Morphe Manager**，確認已匯入上方自動更新訂閱網址或本機 `.mpp` 檔案（可同時匯入 `rushiranpise/morphe-patches`）。
 3. **選擇目標 APK 與勾選修補項目**：
    - 選取 Google 相簿 APK（支援原始未修補的 `com.google.android.apps.photos` 或已修補的 `app.morphe.android.apps.photos`）。
    - 確認勾選：
