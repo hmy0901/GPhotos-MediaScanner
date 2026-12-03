@@ -1,0 +1,123 @@
+{
+  "NOTE": "Do NOT manually edit this file. This file is automatically updated when semantic release (release.yml) runs. Manually editing this file can break your releases and break third party tools that use this file.",
+  "version": "1.0.0",
+  "patches": [
+    {
+      "name": "Independent media scanner",
+      "description": "Enables Google Photos to discover, display, classify, and back up local photos and videos directly from the filesystem and SAF document trees even when Android's native MediaStore is empty, stale, or broken.",
+      "default": true,
+      "dependencies": [
+        "ResourcePatch"
+      ],
+      "compatiblePackages": [
+        {
+          "packageName": "com.google.android.apps.photos",
+          "name": "Google Photos",
+          "description": null,
+          "apkFileType": "APK",
+          "appIconColor": "#4285F4",
+          "signatures": null,
+          "targets": [
+            {
+              "version": "7.98.0.1001971222",
+              "versionCodes": {
+                "ARM64_V8A": 52589059,
+                "ARMEABI_V7A": 52589059,
+                "X86_64": 52589059,
+                "X86": 52589059
+              },
+              "isExperimental": false,
+              "minSdk": null,
+              "description": null
+            },
+            {
+              "version": "7.96.0.996044120",
+              "versionCodes": {
+                "ARM64_V8A": 52514927,
+                "ARMEABI_V7A": 52514927,
+                "X86_64": 52514927,
+                "X86": 52514927
+              },
+              "isExperimental": false,
+              "minSdk": null,
+              "description": null
+            },
+            {
+              "version": "7.92.0.977185651",
+              "versionCodes": {
+                "ARM64_V8A": 52372370,
+                "ARMEABI_V7A": 52372370,
+                "X86_64": 52372370,
+                "X86": 52372370
+              },
+              "isExperimental": false,
+              "minSdk": null,
+              "description": null
+            },
+            {
+              "version": null,
+              "versionCodes": null,
+              "isExperimental": false,
+              "minSdk": null,
+              "description": null
+            }
+          ]
+        },
+        {
+          "packageName": "app.morphe.android.apps.photos",
+          "name": "Google Photos (Morphe)",
+          "description": null,
+          "apkFileType": "APK",
+          "appIconColor": "#4285F4",
+          "signatures": null,
+          "targets": [
+            {
+              "version": "7.98.0.1001971222",
+              "versionCodes": {
+                "ARM64_V8A": 52589059,
+                "ARMEABI_V7A": 52589059,
+                "X86_64": 52589059,
+                "X86": 52589059
+              },
+              "isExperimental": false,
+              "minSdk": null,
+              "description": null
+            },
+            {
+              "version": "7.96.0.996044120",
+              "versionCodes": {
+                "ARM64_V8A": 52514927,
+                "ARMEABI_V7A": 52514927,
+                "X86_64": 52514927,
+                "X86": 52514927
+              },
+              "isExperimental": false,
+              "minSdk": null,
+              "description": null
+            },
+            {
+              "version": "7.92.0.977185651",
+              "versionCodes": {
+                "ARM64_V8A": 52372370,
+                "ARMEABI_V7A": 52372370,
+                "X86_64": 52372370,
+                "X86": 52372370
+              },
+              "isExperimental": false,
+              "minSdk": null,
+              "description": null
+            },
+            {
+              "version": null,
+              "versionCodes": null,
+              "isExperimental": false,
+              "minSdk": null,
+              "description": null
+            }
+          ]
+        }
+      ],
+      "options": []
+    }
+  ]
+}
