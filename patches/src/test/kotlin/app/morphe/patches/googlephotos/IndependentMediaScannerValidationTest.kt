@@ -495,10 +495,15 @@ class IndependentMediaScannerValidationTest {
             "generation_modified ASC",
         ).use { c ->
             assertEquals(2, c!!.count, "Incremental generation_modified query must return only the 2 new files")
-            assertTrue(c.moveToNext())
-            assertEquals("INCREMENTAL_3.jpg", c.getString(1))
-            assertTrue(c.moveToNext())
-            assertEquals("INCREMENTAL_4.mp4", c.getString(1))
+            val incrementalNames = mutableSetOf<String>()
+            var prevGen = maxGenAfterScan1
+            while (c.moveToNext()) {
+                incrementalNames += c.getString(1)
+                val gen = c.getLong(2)
+                assertTrue(gen > prevGen, "generation_modified must strictly increase")
+                prevGen = gen
+            }
+            assertEquals(setOf("INCREMENTAL_3.jpg", "INCREMENTAL_4.mp4"), incrementalNames)
         }
     }
 

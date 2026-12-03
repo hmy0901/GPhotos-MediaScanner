@@ -34,7 +34,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
@@ -54,7 +54,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           chmod +x ./gradlew
-          ./gradlew :patches:buildAndroid :patches:test --no-daemon
+          ./gradlew -Pversion=1.0.0 :patches:buildAndroid :patches:test --no-daemon
 
       - name: Upload CI build artifact (does not modify GitHub Releases)
         uses: actions/upload-artifact@v4
