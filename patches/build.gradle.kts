@@ -2,12 +2,12 @@ group = "app.morphe.gphotos.mediascanner"
 
 patches {
     about {
-        name = "Morphe Google Photos Independent Media Scanner"
+        name = "GPhotos-MediaScanner"
         description = "Independent local media discovery, classification, and backup bridge for Google Photos when MediaStore is empty, stale, or broken."
-        source = "https://github.com/MorpheApp/morphe-patches-template"
-        author = "Morphe MediaScanner Engineering"
-        contact = "https://github.com/MorpheApp"
-        website = "https://morphe.software"
+        source = "https://github.com/hmy0901/GPhotos-MediaScanner"
+        author = "GPhotos-MediaScanner Maintainers"
+        contact = "https://github.com/hmy0901/GPhotos-MediaScanner/issues"
+        website = "https://github.com/hmy0901/GPhotos-MediaScanner"
         license = "GPLv3"
     }
 }

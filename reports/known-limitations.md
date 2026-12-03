@@ -1,12 +1,16 @@
 # Known Issues, Limitations & System Boundary Analysis
 
-## 1. Known Issues (`v1.0.0-beta.1`)
+## 1. Known Issues
 
-### 1.1. Main-Page Freeze After Changing Backup Folder Settings
-- **Observed Environment**: FYT L6315 UIS7862 (Android 10 / API 29), patched Google Photos with MicroG and `patches-1.0.0.mpp`.
-- **Symptom**: After changing backup folder settings (e.g., enabling/disabling device folders for backup) and navigating back to the Google Photos main page, the application UI may freeze / become unresponsive.
-- **Workaround**: Remove Google Photos from Android's recent tasks switcher and reopen the application. Normal operation and background backup resume immediately.
-- **Root Cause Status**: **Not yet confirmed.** This issue is intentionally left unpatched in `v1.0.0-beta.1` to preserve the verified real-device working baseline for future debugging and trace collection.
+### 1.1. Main-Page Freeze After Changing Backup Folder Settings (`v1.0.0-beta.1` -> Fixed in `v1.1.0`)
+- **Affected Version**: `v1.0.0-beta.1` (`patches-1.0.0.mpp`).
+- **Observed Environment**: FYT L6315 UIS7862 (Android 10 / API 29), patched Google Photos with MicroG.
+- **Symptom**: After changing backup folder settings and navigating back to the Google Photos main page, the application UI could freeze / become unresponsive due to coarse database lock contention (including `File.exists()` inside locks), synchronous SAF/IPC checks on the UI thread, and immediate un-throttled resume scans/notifications.
+- **Resolution (`v1.1.0`)**: Replaced coarse locks with `ReentrantReadWriteLock` + lock-free `ConcurrentHashMap`/snapshot UI queries (`queryMediaStoreNonBlocking`), moved disk I/O outside locks, isolated filesystem traversal and SAF materialization from the Main Thread, cached permission checks (`2s` TTL), and added `30s` debounce + `1.5s` settle delay on `HomeActivity.onStart()`.
+- **Workaround (for `v1.0.0-beta.1` users)**: Remove Google Photos from Android's recent tasks switcher and reopen the application.
+
+### 1.2. 200MB File Size Bypass Fallback (`v1.1.0+`)
+- When `bypass200MbLimit` is enabled (default `true`), the patch raises hardcoded `209715200L` (200 MiB) Dalvik constants to 10 GiB and allows >200 MiB files in `FileSystemAndSafScanner`. If a newer Google Photos build enforces upload limits exclusively via server-side Phenotype flags without a `209715200L` constant in DEX, the bytecode size-bypass hook logs an informational notice and skips gracefully without failing the Independent Media Scanner patch.
 
 ---
 

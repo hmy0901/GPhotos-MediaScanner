@@ -46,9 +46,13 @@ public final class MediaStoreBridge {
         }
     };
 
+    private static final long RESUME_SCAN_DEBOUNCE_MS = 30_000L;
+    private static final long RESUME_SCAN_SETTLE_DELAY_MS = 1_500L;
+
     private static final AtomicBoolean INITIALIZED = new AtomicBoolean(false);
     private static final AtomicBoolean RECEIVER_REGISTERED = new AtomicBoolean(false);
     private static final AtomicBoolean SCAN_IN_PROGRESS = new AtomicBoolean(false);
+    private static final AtomicBoolean SCAN_SCHEDULED = new AtomicBoolean(false);
     private static final AtomicLong COMPLETED_SCAN_COUNT = new AtomicLong(0L);
     private static final AtomicLong LAST_SCAN_TIMESTAMP_MS = new AtomicLong(0L);
 
@@ -64,12 +68,23 @@ public final class MediaStoreBridge {
         autoBackgroundScanEnabled = enableAutoBackgroundScan;
         COMPLETED_SCAN_COUNT.set(0L);
         LAST_SCAN_TIMESTAMP_MS.set(0L);
+        SCAN_SCHEDULED.set(false);
         lastScanSummary = null;
+        MediaScannerConfig.setTestOverrideBypass200MbLimit(null);
+        MediaScannerConfig.invalidatePermissionCache();
         if (context != null) {
             Context app = context.getApplicationContext();
             appContext = (app != null) ? app : context;
             INITIALIZED.set(true);
         }
+    }
+
+    public static boolean isAutoBackgroundScanEnabled() {
+        return autoBackgroundScanEnabled;
+    }
+
+    public static boolean isMainThread() {
+        return MediaScannerConfig.isMainThread();
     }
 
     public static void enterInternalQuery() {
@@ -105,13 +120,16 @@ public final class MediaStoreBridge {
 
     /**
      * Hook entrypoint called from HomeActivity.onStart().
+     * Debounces resume scans (30s) and delays scheduling by 1.5s so UI / Backup Settings
+     * navigation transitions complete before background filesystem traversal runs.
      */
     public static void onActivityStarted(Activity activity) {
         if (activity == null) return;
         init(activity);
+        MediaScannerConfig.invalidatePermissionCache();
         long now = System.currentTimeMillis();
-        if (now - LAST_SCAN_TIMESTAMP_MS.get() > 5000L) {
-            triggerAsyncScan(false);
+        if (now - LAST_SCAN_TIMESTAMP_MS.get() > RESUME_SCAN_DEBOUNCE_MS) {
+            triggerDelayedAsyncScan(false, RESUME_SCAN_SETTLE_DELAY_MS);
         }
     }
 
@@ -140,11 +158,28 @@ public final class MediaStoreBridge {
     }
 
     public static void triggerAsyncScan(final boolean forceFullMetadata) {
+        triggerDelayedAsyncScan(forceFullMetadata, 0L);
+    }
+
+    public static void triggerDelayedAsyncScan(final boolean forceFullMetadata, long delayMs) {
         ensureSchedulerStarted();
+        if (delayMs > 0L) {
+            if (!SCAN_SCHEDULED.compareAndSet(false, true)) {
+                return;
+            }
+            executor.schedule(new Runnable() {
+                @Override
+                public void run() {
+                    SCAN_SCHEDULED.set(false);
+                    runScanInternal(forceFullMetadata, false);
+                }
+            }, delayMs, TimeUnit.MILLISECONDS);
+            return;
+        }
         executor.execute(new Runnable() {
             @Override
             public void run() {
-                runScanInternal(forceFullMetadata);
+                runScanInternal(forceFullMetadata, false);
             }
         });
     }
@@ -157,14 +192,17 @@ public final class MediaStoreBridge {
             Context app = context.getApplicationContext();
             appContext = (app != null) ? app : context;
         }
-        return runScanInternal(forceFullMetadata);
+        return runScanInternal(forceFullMetadata, true);
     }
 
     public static FileSystemAndSafScanner.ScanSummary getLastScanSummary() {
         return lastScanSummary;
     }
 
-    private static synchronized FileSystemAndSafScanner.ScanSummary runScanInternal(boolean forceFullMetadata) {
+    private static FileSystemAndSafScanner.ScanSummary runScanInternal(
+            boolean forceFullMetadata,
+            boolean bypassNotifyThrottle
+    ) {
         Context ctx = appContext;
         if (ctx == null) return null;
         if (!SCAN_IN_PROGRESS.compareAndSet(false, true)) {
@@ -174,7 +212,9 @@ public final class MediaStoreBridge {
             MediaScannerDatabase db = MediaScannerDatabase.getInstance(ctx);
             FileSystemAndSafScanner scanner = new FileSystemAndSafScanner(db);
             ContentResolver resolver = ctx.getContentResolver();
-            FileSystemAndSafScanner.ScanSummary summary = scanner.runScan(ctx, resolver, forceFullMetadata);
+            FileSystemAndSafScanner.ScanSummary summary = scanner.runScan(
+                    ctx, resolver, forceFullMetadata, bypassNotifyThrottle
+            );
             lastScanSummary = summary;
             LAST_SCAN_TIMESTAMP_MS.set(System.currentTimeMillis());
             COMPLETED_SCAN_COUNT.incrementAndGet();
@@ -190,20 +230,14 @@ public final class MediaStoreBridge {
         }
     }
 
-    private static void ensureInitialScanIfBackgroundThread() {
+    private static void ensureInitialScanIfBackgroundThread(boolean mainThread) {
         if (COMPLETED_SCAN_COUNT.get() > 0L) {
             return;
         }
-        boolean isMainThread = false;
-        try {
-            Looper mainLooper = Looper.getMainLooper();
-            isMainThread = (mainLooper != null && mainLooper.getThread() == Thread.currentThread());
-        } catch (Throwable ignored) {
-        }
-        if (!isMainThread && appContext != null) {
-            runScanInternal(false);
-        } else {
-            triggerAsyncScan(false);
+        if (!mainThread && appContext != null) {
+            runScanInternal(false, false);
+        } else if (autoBackgroundScanEnabled) {
+            triggerDelayedAsyncScan(false, RESUME_SCAN_SETTLE_DELAY_MS);
         }
     }
 
@@ -242,8 +276,24 @@ public final class MediaStoreBridge {
             return new MatrixCursor(projection != null ? projection : new String[0]);
         }
 
-        ensureInitialScanIfBackgroundThread();
+        boolean mainThread = isMainThread();
+        ensureInitialScanIfBackgroundThread(mainThread);
         MediaScannerDatabase db = MediaScannerDatabase.getInstance(ctx);
+
+        if (mainThread) {
+            // UI / Backup-Settings queries must never perform synchronous SAF disk copying
+            // or stall waiting on a background scan write lock.
+            return db.queryMediaStoreNonBlocking(
+                    uri,
+                    projection,
+                    selection,
+                    selectionArgs,
+                    sortOrder,
+                    null,
+                    false,
+                    false
+            );
+        }
 
         // Android 10 File-path opener quirk: wtr.n / byjh.b queries single-item URI for {"_data"}
         // to open new File(_data). For SAF-backed items, materialize on demand to local cache file.
@@ -290,8 +340,13 @@ public final class MediaStoreBridge {
             return new MatrixCursor(projection != null ? projection : new String[0]);
         }
 
-        ensureInitialScanIfBackgroundThread();
+        boolean mainThread = isMainThread();
+        ensureInitialScanIfBackgroundThread(mainThread);
         MediaScannerDatabase db = MediaScannerDatabase.getInstance(ctx);
+
+        if (mainThread) {
+            return db.queryMediaStoreWithBundleNonBlocking(uri, projection, queryArgs);
+        }
 
         Cursor safMaterialized = maybeMaterializeSafDataCursor(ctx, resolver, db, uri, projection);
         if (safMaterialized != null) {
@@ -319,7 +374,10 @@ public final class MediaStoreBridge {
                 long id = parseMediaStoreId(uri);
                 if (id > 0L) {
                     MediaScannerDatabase db = MediaScannerDatabase.getInstance(ctx);
-                    MediaScannerDatabase.ScannedMediaRecord rec = db.getRecordById(id);
+                    MediaScannerDatabase.ScannedMediaRecord rec = db.getActiveRecordByIdFast(id);
+                    if (rec == null) {
+                        rec = db.getRecordById(id);
+                    }
                     if (rec != null && rec.isDeleted == 0) {
                         if (!TextUtils.isEmpty(rec.realFilePath)) {
                             File file = new File(rec.realFilePath);
@@ -370,7 +428,10 @@ public final class MediaStoreBridge {
                 long id = parseMediaStoreId(uri);
                 if (id > 0L) {
                     MediaScannerDatabase db = MediaScannerDatabase.getInstance(ctx);
-                    MediaScannerDatabase.ScannedMediaRecord rec = db.getRecordById(id);
+                    MediaScannerDatabase.ScannedMediaRecord rec = db.getActiveRecordByIdFast(id);
+                    if (rec == null) {
+                        rec = db.getRecordById(id);
+                    }
                     if (rec != null && rec.isDeleted == 0) {
                         if (!TextUtils.isEmpty(rec.realFilePath)) {
                             File file = new File(rec.realFilePath);
@@ -388,11 +449,13 @@ public final class MediaStoreBridge {
                             } finally {
                                 exitInternalQuery();
                             }
-                            // Fallback: materialize SAF stream to temp file and open PFD
-                            File materialized = materializeSafRecordToCache(ctx, resolver, rec);
-                            if (materialized != null && materialized.isFile()) {
-                                return ParcelFileDescriptor.open(
-                                        materialized, ParcelFileDescriptor.parseMode(effectiveMode));
+                            // Fallback: materialize SAF stream to temp file only off the Main Thread
+                            if (!isMainThread()) {
+                                File materialized = materializeSafRecordToCache(ctx, resolver, rec);
+                                if (materialized != null && materialized.isFile()) {
+                                    return ParcelFileDescriptor.open(
+                                            materialized, ParcelFileDescriptor.parseMode(effectiveMode));
+                                }
                             }
                         }
                     }
@@ -429,7 +492,10 @@ public final class MediaStoreBridge {
                 long id = parseMediaStoreId(uri);
                 if (id > 0L) {
                     MediaScannerDatabase db = MediaScannerDatabase.getInstance(ctx);
-                    MediaScannerDatabase.ScannedMediaRecord rec = db.getRecordById(id);
+                    MediaScannerDatabase.ScannedMediaRecord rec = db.getActiveRecordByIdFast(id);
+                    if (rec == null) {
+                        rec = db.getRecordById(id);
+                    }
                     if (rec != null && rec.isDeleted == 0) {
                         if (!TextUtils.isEmpty(rec.realFilePath)) {
                             File file = new File(rec.realFilePath);
@@ -469,7 +535,10 @@ public final class MediaStoreBridge {
                 long id = parseMediaStoreId(uri);
                 if (id > 0L) {
                     MediaScannerDatabase db = MediaScannerDatabase.getInstance(ctx);
-                    MediaScannerDatabase.ScannedMediaRecord rec = db.getRecordById(id);
+                    MediaScannerDatabase.ScannedMediaRecord rec = db.getActiveRecordByIdFast(id);
+                    if (rec == null) {
+                        rec = db.getRecordById(id);
+                    }
                     if (rec != null && rec.isDeleted == 0 && !TextUtils.isEmpty(rec.mimeType)) {
                         return rec.mimeType;
                     }
@@ -602,7 +671,7 @@ public final class MediaStoreBridge {
                 new Runnable() {
                     @Override
                     public void run() {
-                        runScanInternal(false);
+                        runScanInternal(false, false);
                     }
                 },
                 MediaScannerConfig.DEFAULT_SCAN_INTERVAL_SEC,
@@ -635,6 +704,7 @@ public final class MediaStoreBridge {
                         MediaScannerConfig.addCustomSafTreeUri(ctx, Uri.parse(addSaf));
                     }
                     boolean fullScan = intent.getBooleanExtra("full_scan", false);
+                    MediaScannerConfig.invalidatePermissionCache();
                     triggerAsyncScan(fullScan);
                 }
             };

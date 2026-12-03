@@ -1,10 +1,10 @@
 {
   "NOTE": "Do NOT manually edit this file. This file is automatically updated when semantic release (release.yml) runs. Manually editing this file can break your releases and break third party tools that use this file.",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "patches": [
     {
       "name": "Independent media scanner",
-      "description": "Enables Google Photos to discover, display, classify, and back up local photos and videos directly from the filesystem and SAF document trees even when Android's native MediaStore is empty, stale, or broken.",
+      "description": "Enables Google Photos to discover, display, classify, and back up local photos and videos (including >200MB files) directly from the filesystem and SAF document trees without blocking the UI thread, even when Android's native MediaStore is empty, stale, or broken.",
       "default": true,
       "dependencies": [
         "ResourcePatch"
@@ -19,47 +19,11 @@
           "signatures": null,
           "targets": [
             {
-              "version": "7.98.0.1001971222",
-              "versionCodes": {
-                "ARM64_V8A": 52589059,
-                "ARMEABI_V7A": 52589059,
-                "X86_64": 52589059,
-                "X86": 52589059
-              },
-              "isExperimental": false,
-              "minSdk": null,
-              "description": null
-            },
-            {
-              "version": "7.96.0.996044120",
-              "versionCodes": {
-                "ARM64_V8A": 52514927,
-                "ARMEABI_V7A": 52514927,
-                "X86_64": 52514927,
-                "X86": 52514927
-              },
-              "isExperimental": false,
-              "minSdk": null,
-              "description": null
-            },
-            {
-              "version": "7.92.0.977185651",
-              "versionCodes": {
-                "ARM64_V8A": 52372370,
-                "ARMEABI_V7A": 52372370,
-                "X86_64": 52372370,
-                "X86": 52372370
-              },
-              "isExperimental": false,
-              "minSdk": null,
-              "description": null
-            },
-            {
               "version": null,
               "versionCodes": null,
               "isExperimental": false,
               "minSdk": null,
-              "description": null
+              "description": "Version-agnostic (primary verified baseline: 7.92.0.977185651 / 7.92.x)"
             }
           ]
         },
@@ -72,52 +36,35 @@
           "signatures": null,
           "targets": [
             {
-              "version": "7.98.0.1001971222",
-              "versionCodes": {
-                "ARM64_V8A": 52589059,
-                "ARMEABI_V7A": 52589059,
-                "X86_64": 52589059,
-                "X86": 52589059
-              },
-              "isExperimental": false,
-              "minSdk": null,
-              "description": null
-            },
-            {
-              "version": "7.96.0.996044120",
-              "versionCodes": {
-                "ARM64_V8A": 52514927,
-                "ARMEABI_V7A": 52514927,
-                "X86_64": 52514927,
-                "X86": 52514927
-              },
-              "isExperimental": false,
-              "minSdk": null,
-              "description": null
-            },
-            {
-              "version": "7.92.0.977185651",
-              "versionCodes": {
-                "ARM64_V8A": 52372370,
-                "ARMEABI_V7A": 52372370,
-                "X86_64": 52372370,
-                "X86": 52372370
-              },
-              "isExperimental": false,
-              "minSdk": null,
-              "description": null
-            },
-            {
               "version": null,
               "versionCodes": null,
               "isExperimental": false,
               "minSdk": null,
-              "description": null
+              "description": "Version-agnostic (primary verified baseline: 7.92.0.977185651 / 7.92.x)"
             }
           ]
         }
       ],
-      "options": []
+      "options": [
+        {
+          "key": "bypass200MbLimit",
+          "title": "Bypass 200MB backup file size limit",
+          "description": "Raises hardcoded 200 MiB (209715200 bytes) backup/upload file size limits to 10 GiB. Gracefully skips the bytecode size hook if the target APK uses server-side flags instead of a hardcoded constant.",
+          "required": false,
+          "type": "kotlin.Boolean",
+          "default": true,
+          "values": null
+        },
+        {
+          "key": "customScanRoots",
+          "title": "Custom scan folders (optional)",
+          "description": "Semicolon- or newline-separated absolute directory paths to scan in background workers (e.g., /storage/usb0/DVR;/storage/sdcard1/Dashcam).",
+          "required": false,
+          "type": "kotlin.String",
+          "default": "",
+          "values": null
+        }
+      ]
     }
   ]
 }

@@ -18,6 +18,9 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 /**
  * Persistent private SQLite index mirroring the Android MediaStore.Files schema.
@@ -139,6 +142,9 @@ public final class MediaScannerDatabase {
     private static volatile MediaScannerDatabase instance;
 
     private final File dbFile;
+    private final ReentrantReadWriteLock dbLock = new ReentrantReadWriteLock();
+    private final ConcurrentHashMap<Long, ScannedMediaRecord> activeById = new ConcurrentHashMap<>();
+    private volatile List<ScannedMediaRecord> activeSnapshot = Collections.emptyList();
     private SQLiteDatabase db;
 
     public MediaScannerDatabase(File dbFile) {
@@ -167,20 +173,73 @@ public final class MediaScannerDatabase {
         instance = testDb;
     }
 
-    public synchronized SQLiteDatabase ensureOpen() {
-        if (db != null && db.isOpen()) {
-            return db;
-        }
-        if (dbFile.getParentFile() != null && !dbFile.getParentFile().exists()) {
-            dbFile.getParentFile().mkdirs();
-        }
-        db = SQLiteDatabase.openOrCreateDatabase(dbFile, null);
+    public SQLiteDatabase ensureOpen() {
+        dbLock.writeLock().lock();
         try {
-            db.enableWriteAheadLogging();
-        } catch (Throwable ignored) {
+            if (db != null && db.isOpen()) {
+                return db;
+            }
+            if (dbFile.getParentFile() != null && !dbFile.getParentFile().exists()) {
+                dbFile.getParentFile().mkdirs();
+            }
+            db = SQLiteDatabase.openOrCreateDatabase(dbFile, null);
+            try {
+                db.enableWriteAheadLogging();
+            } catch (Throwable ignored) {
+            }
+            initSchema(db);
+            refreshInMemoryCacheLocked();
+            return db;
+        } finally {
+            dbLock.writeLock().unlock();
         }
-        initSchema(db);
-        return db;
+    }
+
+    private void refreshInMemoryCacheLocked() {
+        if (db == null || !db.isOpen()) return;
+        activeById.clear();
+        List<ScannedMediaRecord> snapshot = new ArrayList<>();
+        try (Cursor c = db.rawQuery(
+                "SELECT * FROM " + TABLE_ITEMS + " WHERE is_deleted = 0 ORDER BY date_modified DESC, _id DESC",
+                null)) {
+            if (c != null) {
+                while (c.moveToNext()) {
+                    ScannedMediaRecord rec = cursorToRecord(c);
+                    activeById.put(rec.id, rec);
+                    snapshot.add(rec);
+                }
+            }
+        } catch (Throwable t) {
+            Log.w(MediaScannerConfig.TAG, "Failed preloading in-memory scanner cache", t);
+        }
+        activeSnapshot = Collections.unmodifiableList(snapshot);
+    }
+
+    private void rebuildSnapshotFromActiveMap() {
+        List<ScannedMediaRecord> list = new ArrayList<>(activeById.values());
+        Collections.sort(list, (a, b) -> {
+            int cmp = Long.compare(b.dateModifiedSec, a.dateModifiedSec);
+            return cmp != 0 ? cmp : Long.compare(b.id, a.id);
+        });
+        activeSnapshot = Collections.unmodifiableList(list);
+    }
+
+    public void acquireWriteLockForTest() {
+        dbLock.writeLock().lock();
+    }
+
+    public void releaseWriteLockForTest() {
+        if (dbLock.isWriteLockedByCurrentThread()) {
+            dbLock.writeLock().unlock();
+        }
+    }
+
+    /**
+     * Lock-free O(1) lookup of an active indexed record from the in-memory cache.
+     */
+    public ScannedMediaRecord getActiveRecordByIdFast(long id) {
+        if (id <= 0L) return null;
+        return activeById.get(id);
     }
 
     private static void initSchema(SQLiteDatabase db) {
@@ -245,91 +304,132 @@ public final class MediaScannerDatabase {
                 + "ON " + TABLE_ITEMS + "(is_deleted, _size, content_identity_hash);");
     }
 
-    public synchronized long nextMetaCounter(String key, long initialBase) {
-        SQLiteDatabase sdb = ensureOpen();
-        long current = initialBase;
-        try (Cursor c = sdb.rawQuery(
-                "SELECT meta_value FROM " + TABLE_META + " WHERE meta_key = ?",
-                new String[]{key})) {
-            if (c != null && c.moveToFirst()) {
-                current = Math.max(initialBase, c.getLong(0));
+    public long nextMetaCounter(String key, long initialBase) {
+        dbLock.writeLock().lock();
+        try {
+            SQLiteDatabase sdb = ensureOpen();
+            long current = initialBase;
+            try (Cursor c = sdb.rawQuery(
+                    "SELECT meta_value FROM " + TABLE_META + " WHERE meta_key = ?",
+                    new String[]{key})) {
+                if (c != null && c.moveToFirst()) {
+                    current = Math.max(initialBase, c.getLong(0));
+                }
             }
+            long next = current + 1L;
+            ContentValues cv = new ContentValues();
+            cv.put("meta_key", key);
+            cv.put("meta_value", next);
+            sdb.insertWithOnConflict(TABLE_META, null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+            return next;
+        } finally {
+            dbLock.writeLock().unlock();
         }
-        long next = current + 1L;
-        ContentValues cv = new ContentValues();
-        cv.put("meta_key", key);
-        cv.put("meta_value", next);
-        sdb.insertWithOnConflict(TABLE_META, null, cv, SQLiteDatabase.CONFLICT_REPLACE);
-        return next;
     }
 
-    public synchronized long nextSyntheticMediaId() {
+    public long nextSyntheticMediaId() {
         return nextMetaCounter("next_synthetic_id", MediaScannerConfig.SYNTHETIC_ID_BASE);
     }
 
-    public synchronized long nextGenerationNumber() {
+    public long nextGenerationNumber() {
         return nextMetaCounter("generation_counter", 100L);
     }
 
-    public synchronized long nextScanCycleId() {
+    public long nextScanCycleId() {
         return nextMetaCounter("scan_cycle_id", 1L);
     }
 
-    public synchronized int getActiveMediaCount() {
-        SQLiteDatabase sdb = ensureOpen();
-        try (Cursor c = sdb.rawQuery(
-                "SELECT COUNT(*) FROM " + TABLE_ITEMS + " WHERE is_deleted = 0", null)) {
-            if (c != null && c.moveToFirst()) {
-                return c.getInt(0);
+    public int getActiveMediaCount() {
+        dbLock.readLock().lock();
+        try {
+            SQLiteDatabase sdb = ensureOpenReadLocked();
+            try (Cursor c = sdb.rawQuery(
+                    "SELECT COUNT(*) FROM " + TABLE_ITEMS + " WHERE is_deleted = 0", null)) {
+                if (c != null && c.moveToFirst()) {
+                    return c.getInt(0);
+                }
             }
+            return 0;
+        } finally {
+            dbLock.readLock().unlock();
         }
-        return 0;
     }
 
-    public synchronized ScannedMediaRecord getRecordById(long id) {
-        SQLiteDatabase sdb = ensureOpen();
-        try (Cursor c = sdb.rawQuery(
-                "SELECT * FROM " + TABLE_ITEMS + " WHERE _id = ? LIMIT 1",
-                new String[]{String.valueOf(id)})) {
-            if (c != null && c.moveToFirst()) {
-                return cursorToRecord(c);
-            }
+    private SQLiteDatabase ensureOpenReadLocked() {
+        if (db != null && db.isOpen()) {
+            return db;
         }
-        return null;
+        dbLock.readLock().unlock();
+        try {
+            return ensureOpen();
+        } finally {
+            dbLock.readLock().lock();
+        }
     }
 
-    public synchronized ScannedMediaRecord getRecordByCanonicalKey(String canonicalKey) {
+    public ScannedMediaRecord getRecordById(long id) {
+        ScannedMediaRecord cached = activeById.get(id);
+        if (cached != null) {
+            return cached;
+        }
+        dbLock.readLock().lock();
+        try {
+            SQLiteDatabase sdb = ensureOpenReadLocked();
+            try (Cursor c = sdb.rawQuery(
+                    "SELECT * FROM " + TABLE_ITEMS + " WHERE _id = ? LIMIT 1",
+                    new String[]{String.valueOf(id)})) {
+                if (c != null && c.moveToFirst()) {
+                    return cursorToRecord(c);
+                }
+            }
+            return null;
+        } finally {
+            dbLock.readLock().unlock();
+        }
+    }
+
+    public ScannedMediaRecord getRecordByCanonicalKey(String canonicalKey) {
         if (TextUtils.isEmpty(canonicalKey)) return null;
-        SQLiteDatabase sdb = ensureOpen();
-        try (Cursor c = sdb.rawQuery(
-                "SELECT * FROM " + TABLE_ITEMS + " WHERE canonical_key = ? LIMIT 1",
-                new String[]{canonicalKey})) {
-            if (c != null && c.moveToFirst()) {
-                return cursorToRecord(c);
+        dbLock.readLock().lock();
+        try {
+            SQLiteDatabase sdb = ensureOpenReadLocked();
+            try (Cursor c = sdb.rawQuery(
+                    "SELECT * FROM " + TABLE_ITEMS + " WHERE canonical_key = ? LIMIT 1",
+                    new String[]{canonicalKey})) {
+                if (c != null && c.moveToFirst()) {
+                    return cursorToRecord(c);
+                }
             }
+            return null;
+        } finally {
+            dbLock.readLock().unlock();
         }
-        return null;
     }
 
-    public synchronized ScannedMediaRecord getRecordByDataPath(String dataPath) {
+    public ScannedMediaRecord getRecordByDataPath(String dataPath) {
         if (TextUtils.isEmpty(dataPath)) return null;
-        SQLiteDatabase sdb = ensureOpen();
-        try (Cursor c = sdb.rawQuery(
-                "SELECT * FROM " + TABLE_ITEMS + " WHERE _data = ? LIMIT 1",
-                new String[]{dataPath})) {
-            if (c != null && c.moveToFirst()) {
-                return cursorToRecord(c);
+        dbLock.readLock().lock();
+        try {
+            SQLiteDatabase sdb = ensureOpenReadLocked();
+            try (Cursor c = sdb.rawQuery(
+                    "SELECT * FROM " + TABLE_ITEMS + " WHERE _data = ? LIMIT 1",
+                    new String[]{dataPath})) {
+                if (c != null && c.moveToFirst()) {
+                    return cursorToRecord(c);
+                }
             }
+            return null;
+        } finally {
+            dbLock.readLock().unlock();
         }
-        return null;
     }
 
     /**
      * Finds a candidate record that was moved or renamed in the current scan cycle:
-     * must not have been seen at its old location in scanId, its old file must no longer exist,
-     * and it must have matching byte size and content_identity_hash.
+     * queries candidates under readLock and releases the lock before performing File.exists() disk I/O
+     * so UI queries never contend with filesystem existence checks.
      */
-    public synchronized ScannedMediaRecord findMovedOrRenamedCandidate(
+    public ScannedMediaRecord findMovedOrRenamedCandidate(
             long sizeBytes,
             String contentIdentityHash,
             long currentScanId
@@ -337,86 +437,136 @@ public final class MediaScannerDatabase {
         if (sizeBytes <= 0 || TextUtils.isEmpty(contentIdentityHash)) {
             return null;
         }
-        SQLiteDatabase sdb = ensureOpen();
-        try (Cursor c = sdb.rawQuery(
-                "SELECT * FROM " + TABLE_ITEMS
-                        + " WHERE _size = ? AND content_identity_hash = ? AND last_seen_scan_id < ?",
-                new String[]{
-                        String.valueOf(sizeBytes),
-                        contentIdentityHash,
-                        String.valueOf(currentScanId)
-                })) {
-            if (c != null) {
-                while (c.moveToNext()) {
-                    ScannedMediaRecord candidate = cursorToRecord(c);
-                    // Only treat as moved/renamed if the old path genuinely no longer exists on disk
-                    if (!TextUtils.isEmpty(candidate.realFilePath)) {
-                        File oldFile = new File(candidate.realFilePath);
-                        if (!oldFile.exists()) {
-                            return candidate;
-                        }
-                    } else if (candidate.isDeleted == 1) {
-                        return candidate;
+        List<ScannedMediaRecord> candidates = new ArrayList<>();
+        dbLock.readLock().lock();
+        try {
+            SQLiteDatabase sdb = ensureOpenReadLocked();
+            try (Cursor c = sdb.rawQuery(
+                    "SELECT * FROM " + TABLE_ITEMS
+                            + " WHERE _size = ? AND content_identity_hash = ? AND last_seen_scan_id < ?",
+                    new String[]{
+                            String.valueOf(sizeBytes),
+                            contentIdentityHash,
+                            String.valueOf(currentScanId)
+                    })) {
+                if (c != null) {
+                    while (c.moveToNext()) {
+                        candidates.add(cursorToRecord(c));
                     }
                 }
+            }
+        } finally {
+            dbLock.readLock().unlock();
+        }
+
+        // Perform File.exists() checks strictly outside any database lock
+        for (ScannedMediaRecord candidate : candidates) {
+            if (!TextUtils.isEmpty(candidate.realFilePath)) {
+                File oldFile = new File(candidate.realFilePath);
+                if (!oldFile.exists()) {
+                    return candidate;
+                }
+            } else if (candidate.isDeleted == 1) {
+                return candidate;
             }
         }
         return null;
     }
 
-    public synchronized void upsertRecord(ScannedMediaRecord record) {
-        SQLiteDatabase sdb = ensureOpen();
-        ContentValues cv = recordToContentValues(record);
-        sdb.insertWithOnConflict(TABLE_ITEMS, null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+    public void upsertRecord(ScannedMediaRecord record) {
+        dbLock.writeLock().lock();
+        try {
+            SQLiteDatabase sdb = ensureOpen();
+            ContentValues cv = recordToContentValues(record);
+            sdb.insertWithOnConflict(TABLE_ITEMS, null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+            if (record.isDeleted == 0) {
+                activeById.put(record.id, record);
+            } else {
+                activeById.remove(record.id);
+            }
+            rebuildSnapshotFromActiveMap();
+        } finally {
+            dbLock.writeLock().unlock();
+        }
     }
 
-    public synchronized void markSeenInScan(long id, long scanId) {
-        SQLiteDatabase sdb = ensureOpen();
-        ContentValues cv = new ContentValues();
-        cv.put("last_seen_scan_id", scanId);
-        cv.put("is_deleted", 0);
-        sdb.update(TABLE_ITEMS, cv, "_id = ?", new String[]{String.valueOf(id)});
+    public void markSeenInScan(long id, long scanId) {
+        dbLock.writeLock().lock();
+        try {
+            SQLiteDatabase sdb = ensureOpen();
+            ContentValues cv = new ContentValues();
+            cv.put("last_seen_scan_id", scanId);
+            cv.put("is_deleted", 0);
+            sdb.update(TABLE_ITEMS, cv, "_id = ?", new String[]{String.valueOf(id)});
+            ScannedMediaRecord existing = activeById.get(id);
+            if (existing != null) {
+                existing.lastSeenScanId = scanId;
+                existing.isDeleted = 0;
+            } else {
+                refreshInMemoryCacheLocked();
+            }
+        } finally {
+            dbLock.writeLock().unlock();
+        }
     }
 
     /**
      * Marks any records from the given sourceType that were not seen in currentScanId as deleted,
      * and returns the count of newly deleted items.
      */
-    public synchronized int markUnseenAsDeleted(int sourceType, long currentScanId) {
-        SQLiteDatabase sdb = ensureOpen();
-        long gen = nextGenerationNumber();
-        ContentValues cv = new ContentValues();
-        cv.put("is_deleted", 1);
-        cv.put("generation_modified", gen);
-        return sdb.update(
-                TABLE_ITEMS,
-                cv,
-                "source_type = ? AND is_deleted = 0 AND last_seen_scan_id < ?",
-                new String[]{String.valueOf(sourceType), String.valueOf(currentScanId)}
-        );
+    public int markUnseenAsDeleted(int sourceType, long currentScanId) {
+        dbLock.writeLock().lock();
+        try {
+            SQLiteDatabase sdb = ensureOpen();
+            long gen = nextGenerationNumber();
+            ContentValues cv = new ContentValues();
+            cv.put("is_deleted", 1);
+            cv.put("generation_modified", gen);
+            int affected = sdb.update(
+                    TABLE_ITEMS,
+                    cv,
+                    "source_type = ? AND is_deleted = 0 AND last_seen_scan_id < ?",
+                    new String[]{String.valueOf(sourceType), String.valueOf(currentScanId)}
+            );
+            if (affected > 0) {
+                refreshInMemoryCacheLocked();
+            }
+            return affected;
+        } finally {
+            dbLock.writeLock().unlock();
+        }
     }
 
     /**
      * Marks all records from a given sourceType as deleted (e.g., when storage or SAF permission is lost).
      */
-    public synchronized int markAllSourceDeleted(int sourceType) {
-        SQLiteDatabase sdb = ensureOpen();
-        long gen = nextGenerationNumber();
-        ContentValues cv = new ContentValues();
-        cv.put("is_deleted", 1);
-        cv.put("generation_modified", gen);
-        return sdb.update(
-                TABLE_ITEMS,
-                cv,
-                "source_type = ? AND is_deleted = 0",
-                new String[]{String.valueOf(sourceType)}
-        );
+    public int markAllSourceDeleted(int sourceType) {
+        dbLock.writeLock().lock();
+        try {
+            SQLiteDatabase sdb = ensureOpen();
+            long gen = nextGenerationNumber();
+            ContentValues cv = new ContentValues();
+            cv.put("is_deleted", 1);
+            cv.put("generation_modified", gen);
+            int affected = sdb.update(
+                    TABLE_ITEMS,
+                    cv,
+                    "source_type = ? AND is_deleted = 0",
+                    new String[]{String.valueOf(sourceType)}
+            );
+            if (affected > 0) {
+                refreshInMemoryCacheLocked();
+            }
+            return affected;
+        } finally {
+            dbLock.writeLock().unlock();
+        }
     }
 
     /**
      * Executes a full MediaStore-compatible SQL query against scanner_media_items.
      */
-    public synchronized Cursor queryMediaStore(
+    public Cursor queryMediaStore(
             Uri uri,
             String[] projection,
             String selection,
@@ -426,7 +576,90 @@ public final class MediaScannerDatabase {
             boolean matchPending,
             boolean matchTrashed
     ) {
-        SQLiteDatabase sdb = ensureOpen();
+        dbLock.readLock().lock();
+        try {
+            SQLiteDatabase sdb = ensureOpenReadLocked();
+            return queryMediaStoreLocked(
+                    sdb,
+                    uri,
+                    projection,
+                    selection,
+                    selectionArgs,
+                    sortOrder,
+                    limitOverride,
+                    matchPending,
+                    matchTrashed
+            );
+        } finally {
+            dbLock.readLock().unlock();
+        }
+    }
+
+    /**
+     * Non-blocking query path for Android's Main UI / Backup-Settings threads:
+     * serves single-item lookups lock-free from activeById, tries readLock for <= 15 ms,
+     * and falls back immediately to the immutable in-memory snapshot if a background write lock is active.
+     */
+    public Cursor queryMediaStoreNonBlocking(
+            Uri uri,
+            String[] projection,
+            String selection,
+            String[] selectionArgs,
+            String sortOrder,
+            Integer limitOverride,
+            boolean matchPending,
+            boolean matchTrashed
+    ) {
+        String path = uri != null && uri.getPath() != null ? uri.getPath() : "/external/file";
+        long parsedUriId = parseTrailingUriId(path);
+        if (parsedUriId >= 0L && TextUtils.isEmpty(selection)) {
+            ScannedMediaRecord cached = activeById.get(parsedUriId);
+            List<ScannedMediaRecord> single = cached != null
+                    ? Collections.singletonList(cached)
+                    : Collections.emptyList();
+            return buildSnapshotCursor(uri, projection, single);
+        }
+
+        boolean locked = false;
+        try {
+            locked = dbLock.readLock().tryLock(15L, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+        }
+        if (locked) {
+            try {
+                SQLiteDatabase sdb = (db != null && db.isOpen()) ? db : null;
+                if (sdb != null) {
+                    return queryMediaStoreLocked(
+                            sdb,
+                            uri,
+                            projection,
+                            selection,
+                            selectionArgs,
+                            sortOrder,
+                            limitOverride,
+                            matchPending,
+                            matchTrashed
+                    );
+                }
+            } finally {
+                dbLock.readLock().unlock();
+            }
+        }
+        return buildSnapshotCursor(uri, projection, activeSnapshot);
+    }
+
+    private Cursor queryMediaStoreLocked(
+            SQLiteDatabase sdb,
+            Uri uri,
+            String[] projection,
+            String selection,
+            String[] selectionArgs,
+            String sortOrder,
+            Integer limitOverride,
+            boolean matchPending,
+            boolean matchTrashed
+    ) {
         String uriStr = uri != null ? uri.toString() : "content://media/external/file";
         String path = uri != null && uri.getPath() != null ? uri.getPath() : "/external/file";
 
@@ -532,10 +765,27 @@ public final class MediaScannerDatabase {
     /**
      * Unpacks Android 11+ (API 30+) Bundle queryArgs and delegates to queryMediaStore.
      */
-    public synchronized Cursor queryMediaStoreWithBundle(
+    public Cursor queryMediaStoreWithBundle(
             Uri uri,
             String[] projection,
             Bundle queryArgs
+    ) {
+        return queryMediaStoreWithBundleInternal(uri, projection, queryArgs, false);
+    }
+
+    public Cursor queryMediaStoreWithBundleNonBlocking(
+            Uri uri,
+            String[] projection,
+            Bundle queryArgs
+    ) {
+        return queryMediaStoreWithBundleInternal(uri, projection, queryArgs, true);
+    }
+
+    private Cursor queryMediaStoreWithBundleInternal(
+            Uri uri,
+            String[] projection,
+            Bundle queryArgs,
+            boolean nonBlocking
     ) {
         String selection = null;
         String[] selectionArgs = null;
@@ -561,16 +811,78 @@ public final class MediaScannerDatabase {
             matchTrashed = (trashedMode == 1);
         }
 
+        if (nonBlocking) {
+            return queryMediaStoreNonBlocking(
+                    uri, projection, selection, selectionArgs, sortOrder, limit, matchPending, matchTrashed
+            );
+        }
         return queryMediaStore(
-                uri,
-                projection,
-                selection,
-                selectionArgs,
-                sortOrder,
-                limit,
-                matchPending,
-                matchTrashed
+                uri, projection, selection, selectionArgs, sortOrder, limit, matchPending, matchTrashed
         );
+    }
+
+    private Cursor buildSnapshotCursor(Uri uri, String[] projection, List<ScannedMediaRecord> records) {
+        String[] cols = (projection != null && projection.length > 0) ? projection : DEFAULT_PROJECTION;
+        MatrixCursor mc = new MatrixCursor(cols, Math.max(1, records.size()));
+        String path = uri != null && uri.getPath() != null ? uri.getPath() : "/external/file";
+        boolean imagesOnly = path.contains("/images/media");
+        boolean videosOnly = path.contains("/video/media");
+        long filterId = parseTrailingUriId(path);
+
+        for (ScannedMediaRecord r : records) {
+            if (r == null || r.isDeleted != 0) continue;
+            if (imagesOnly && r.mediaType != MediaScannerConfig.MEDIA_TYPE_IMAGE) continue;
+            if (videosOnly && r.mediaType != MediaScannerConfig.MEDIA_TYPE_VIDEO) continue;
+            if (filterId >= 0L && r.id != filterId) continue;
+
+            Object[] row = new Object[cols.length];
+            for (int i = 0; i < cols.length; i++) {
+                row[i] = getRecordColumnValue(r, cols[i]);
+            }
+            mc.addRow(row);
+        }
+        return mc;
+    }
+
+    private static Object getRecordColumnValue(ScannedMediaRecord r, String rawCol) {
+        if (rawCol == null) return null;
+        String col = rawCol.trim();
+        switch (col) {
+            case "_id": return r.id;
+            case "_data": return r.dataPath;
+            case "relative_path": return r.relativePath;
+            case "_display_name": return r.displayName;
+            case "title": return r.title;
+            case "mime_type": return r.mimeType;
+            case "media_type": return r.mediaType;
+            case "_size": return r.sizeBytes;
+            case "date_added": return r.dateAddedSec;
+            case "date_modified": return r.dateModifiedSec;
+            case "datetaken": return r.dateTakenMs;
+            case "generation_added": return r.generationAdded;
+            case "generation_modified": return r.generationModified;
+            case "width": return r.width;
+            case "height": return r.height;
+            case "orientation": return r.orientation;
+            case "duration": return r.durationMs;
+            case "bucket_id": return r.bucketId;
+            case "bucket_display_name": return r.bucketDisplayName;
+            case "is_pending": return 0;
+            case "is_trashed": return 0;
+            case "is_favorite": return 0;
+            case "is_download": return 0;
+            case "is_drm": return 0;
+            case "volume_name": return "external_primary";
+            case "resolution": return (r.width > 0 && r.height > 0) ? (r.width + "x" + r.height) : null;
+            case "canonical_key": return r.canonicalKey;
+            case "real_file_path": return r.realFilePath;
+            case "saf_uri": return r.safUri;
+            case "source_type": return r.sourceType;
+            case "content_identity_hash": return r.contentIdentityHash;
+            case "last_seen_scan_id": return r.lastSeenScanId;
+            case "is_deleted": return r.isDeleted;
+            default: return null;
+        }
     }
 
     private static long parseTrailingUriId(String path) {
@@ -681,13 +993,20 @@ public final class MediaScannerDatabase {
         return (idx >= 0 && !c.isNull(idx)) ? c.getInt(idx) : def;
     }
 
-    public synchronized void close() {
-        if (db != null) {
-            try {
-                db.close();
-            } catch (Throwable ignored) {
+    public void close() {
+        dbLock.writeLock().lock();
+        try {
+            activeById.clear();
+            activeSnapshot = Collections.emptyList();
+            if (db != null) {
+                try {
+                    db.close();
+                } catch (Throwable ignored) {
+                }
+                db = null;
             }
-            db = null;
+        } finally {
+            dbLock.writeLock().unlock();
         }
     }
 }

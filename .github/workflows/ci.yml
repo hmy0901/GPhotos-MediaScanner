@@ -54,7 +54,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           chmod +x ./gradlew
-          ./gradlew -Pversion=1.0.0 :patches:buildAndroid :patches:test --no-daemon
+          ./gradlew -Pversion=1.1.0 :patches:buildAndroid :patches:test --no-daemon
 
       - name: Upload CI build artifact (does not modify GitHub Releases)
         uses: actions/upload-artifact@v4

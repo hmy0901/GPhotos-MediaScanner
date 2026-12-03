@@ -6,7 +6,7 @@
 
 `GPhotos-MediaScanner` 讓 Google 相簿即使在 Android 原生 `MediaStore` 資料庫為空白、不完整、過時或未索引特定目錄的情況下，仍可直接探索、顯示、分類並備份本機與外接儲存空間（例如 USB 隨身碟、SD 卡、行車記錄器資料夾）中的相片與影片。
 
-> **搶先測試版 (`v1.0.0-beta.1`)**：已完成 **FYT L6315 UIS7862（Android 10 / API 29）** 實體車機驗證（搭配既有修補版 Google 相簿與 MicroG），確認 **USB 外接儲存空間影片探索：PASS** 且 **Google 相簿實際雲端備份 USB 影片：PASS**。安裝前請先參閱[已知問題](#已知問題)。
+> **最新版本規劃（`v1.1.0`）**：修復 [Issue #1](https://github.com/hmy0901/GPhotos-MediaScanner/issues/1)（透過無鎖 UI 快照快取與主執行緒 I/O 隔離解決備份設定返回主畫面凍結問題）、新增可選 `bypass200MbLimit`（突破 200MB 檔案備份限制並支援伺服器旗標安全略過）、開放 `customScanRoots` 修補選項，並移除硬性版本鎖定（以 **`7.92.0.977185651` / `7.92.x`** 為主要驗證基準版）。既有的 **`v1.0.0-beta.1`** 預覽發佈產物（`release/patches-1.0.0.mpp`）維持完全不變。
 
 > **獨立專案與授權聲明**：`GPhotos-MediaScanner` 為採用 **GPLv3** 授權的獨立開源專案，與 Google LLC 及 Morphe 專案無隸屬、背書或官方作者關係。文中提及 Morphe 僅作為相容性描述之用，並完整遵循 [`NOTICE`](NOTICE)（GPLv3 第 7c 條）。完整上游授權與出處請參閱 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
 
@@ -18,6 +18,9 @@
 - **廣泛媒體格式與固定記憶體中繼資料解析**：支援 JPEG、PNG、WebP、HEIC/HEIF、GIF、BMP、DNG、AVIF、MP4、M4V、MOV、3GP、MKV、WebM、AVI，並以 `O(1)` 記憶體直接解析標頭、EXIF 與 ISO BMFF `moov`/`tkhd` 區塊，不會因大型影片耗盡記憶體。
 - **私有持久化 SQLite `MediaStore` 鏡像（`morphe_gphotos_media_scanner.db`）**：完整對應 Android `MediaStore.Files` 資料表結構（完全相容 Android 10 內建的 SQLite 3.22.0 與更新版本），支援 `COUNT(*)`、`MAX(...)`、`IN (...)`、鍵集分頁 `(date_modified, _id) <= (?, ?)`、`generation_modified > ?`、Android 10 `sortOrder LIMIT` 與 Android 11+ `Bundle` 查詢參數。
 - **原生整合 Google 相簿管線**：掛鉤 `ContentResolverWrapper`（`Lwba;` / `Lwtr;`）、`HomeActivity.onStart()`、全域媒體讀取權限檢查（`Lapzp;` / `Larek;`），並將 `ContentResolver` 媒體查詢／串流／描述符／MIME 呼叫導向 `MediaStoreBridge`，讓 Google 相簿內建的 `AllPhotosScanConsumer`、`MediaStoreExtensionImpl`（`dedup_key`）、`local_media`、`UploadUtils` 與雲端備份佇列直接處理掃描到的檔案。
+- **非阻塞式 UI 與備份設定隔離（`v1.1.0`）**：改用 `ReentrantReadWriteLock` 搭配無鎖記憶體快取（`ConcurrentHashMap` / 唯讀快照），並在主執行緒強制略過阻斷式掃描、權限 IPC 與同步 SAF 複製，徹底解決從備份資料夾設定返回主畫面時 UI 凍結的問題（修復 [Issue #1](https://github.com/hmy0901/GPhotos-MediaScanner/issues/1)）。
+- **可選 >200MB 備份檔案大小限制解除（`v1.1.0`）**：提供 `bypass200MbLimit` 修補選項（預設 `true`），自動將硬編碼的 `209715200L`（200 MiB）門檻提升至 10 GiB 並放寬掃描器上限；若目標版本改採伺服器端旗標控制，則安全略過位元組碼掛鉤且不影響主修補程式。
+- **不限版本相容性與自訂資料夾選項（`v1.1.0`）**：移除 Google 相簿硬性版本鎖定（`targets = [AppTarget(version = null)]`，主要驗證基準版為 **`7.92.0.977185651` / `7.92.x`**），並新增 `customScanRoots` 選項支援以分號或換行指定自訂目錄。
 - **與既有修補程式零衝突共存**：採用獨立擴充套件封存檔（`extensions/gphotos-mediascanner.mpe`）與套件命名空間（`app.morphe.extension.gphotos.mediascanner`），已通過與 [`rushiranpise/morphe-patches`](https://github.com/rushiranpise/morphe-patches)（`Fix DCIM folder classification`、`Enable DCIM folders backup control`、`GmsCore support`、`Spoof features`、`Change package name`、`AMOLED dark theme`、`Custom branding`）全部 5 種組合（`A`–`E`，含雙向套用順序）的零衝突測試。
 
 ---
@@ -35,12 +38,11 @@
 
 ---
 
-## 已知問題
+## 已知問題（`v1.0.0-beta.1`）
 
-### 變更備份資料夾設定後返回主畫面可能凍結
-- **現象**：在 Google 相簿中更改備份資料夾設定，並返回 Google 相簿主畫面後，應用程式畫面可能會凍結／無回應。
-- **暫時排除方式（Workaround）**：從 Android 的「最近使用的應用程式（多工列表）」中滑掉移除 Google 相簿，再重新開啟即可恢復正常運作。
-- **狀態**：**根本原因尚未確認**。為保留已通過實機驗證的穩定基準版本供後續除錯使用，本 `v1.0.0-beta.1` 版本刻意不修改此行為。詳情請參閱本專案 GitHub Issue 與 [`reports/known-limitations.md`](reports/known-limitations.md)。
+### 變更備份資料夾設定後返回主畫面可能凍結（[Issue #1](https://github.com/hmy0901/GPhotos-MediaScanner/issues/1)）
+- **狀態**：**已於 `v1.1.0` 修復**（透過 `ReentrantReadWriteLock` + 無鎖 UI 快照快取、主執行緒掃描與 I/O 隔離，以及 1.5 秒延遲／30 秒防抖動排程）。
+- **受影響版本**：`v1.0.0-beta.1`（`patches-1.0.0.mpp`）。若使用 `v1.0.0-beta.1` 遇到此情況，從多工列表滑掉 Google 相簿後重新開啟即可恢復正常。詳見 [`reports/known-limitations.md`](reports/known-limitations.md)。
 
 ---
 
@@ -66,7 +68,8 @@
 ## 支援版本與系統需求
 
 - **支援 Android 版本**：Android 10（API 29，含 FYT L6315 UIS7862 車機）至 Android 15+（API 35+）。
-- **已驗證 Google 相簿版本**：`7.92.0.977185651`（`52372370`）、`7.96.0.996044120`（`52514927`）、相容對齊 `7.98.0.1001971222`（`52589059`），以及結構指紋支援其他相容 7.x 版本（`version = null`）。
+- **Google 相簿相容性**：不限版本鎖定（`v1.1.0+` 採用 `version = null` 結構指紋）。**主要驗證基準版本**：**`7.92.0.977185651`（`7.92.x`）**（`52372370`），並已於 `7.96.0.996044120`（`52514927`）完成驗證。
+- **修補選項（`v1.1.0+`）**：`bypass200MbLimit`（布林值，預設 `true`）、`customScanRoots`（字串，預設 `""`）。
 - **是否需要 Root？**：**不需要**（以一般應用程式權限執行）。
 - **Android 10 是否需要特殊權限 `MANAGE_EXTERNAL_STORAGE`？**：**不需要**（Google 相簿已宣告 `requestLegacyExternalStorage=true`，Android 10 僅需標準儲存空間權限）。
 - **是否會影響原廠 Google 相簿與資料？**：**不會**。搭配 `GmsCore support` / `Change package name` 更名為 `app.morphe.android.apps.photos` 時，17 個 ContentProvider Authority 均已隔離，已在 Android 10 實測與預載原廠 `com.google.android.apps.photos` 安全並存。

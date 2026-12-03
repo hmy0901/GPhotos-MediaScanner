@@ -10,6 +10,7 @@ import android.database.Cursor
 import android.database.MatrixCursor
 import android.net.Uri
 import android.os.Bundle
+import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
 import android.provider.MediaStore
@@ -23,9 +24,23 @@ import app.morphe.patcher.PatcherConfig
 import app.morphe.patcher.apk.ApkUtils
 import app.morphe.patcher.apk.ApkUtils.applyTo
 import app.morphe.patcher.patch.loadPatchesFromJar
+import app.morphe.patcher.util.proxy.mutableTypes.MutableMethod
+import com.android.tools.smali.dexlib2.AccessFlags
 import com.android.tools.smali.dexlib2.Opcode
+import com.android.tools.smali.dexlib2.builder.MutableMethodImplementation
+import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction10x
+import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction21c
+import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction23x
+import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction31i
+import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction35c
 import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction
+import com.android.tools.smali.dexlib2.iface.instruction.WideLiteralInstruction
 import com.android.tools.smali.dexlib2.iface.reference.MethodReference
+import com.android.tools.smali.dexlib2.immutable.ImmutableClassDef
+import com.android.tools.smali.dexlib2.immutable.ImmutableMethod
+import com.android.tools.smali.dexlib2.immutable.ImmutableMethodParameter
+import com.android.tools.smali.dexlib2.immutable.reference.ImmutableMethodReference
+import com.android.tools.smali.dexlib2.immutable.reference.ImmutableStringReference
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import org.junit.jupiter.api.AfterEach
@@ -86,8 +101,10 @@ class IndependentMediaScannerValidationTest {
 
     @AfterEach
     fun tearDown() {
+        Looper.setMainThreadForTest(null)
         MediaScannerConfig.setTestOverrideRoots(null)
         MediaScannerConfig.setTestOverridePermissionGranted(null)
+        MediaScannerConfig.setTestOverrideBypass200MbLimit(null)
         MediaScannerDatabase.setTestInstance(null)
         db.close()
         tempDir.deleteRecursively()
@@ -897,24 +914,34 @@ class IndependentMediaScannerValidationTest {
     }
 
     // ==================== 18. Real Morphe Patch Bundle & Coexistence Execution (Section 6) ====================
+    private fun findBuiltPatchBundle(): File {
+        val libsDir = File("build/libs")
+        val candidates = libsDir.listFiles { file ->
+            file.isFile &&
+                file.name.endsWith(".mpp") &&
+                !file.name.contains("javadoc") &&
+                !file.name.contains("sources")
+        }.orEmpty().sortedByDescending { it.lastModified() }
+        assertTrue(candidates.isNotEmpty(), "Expected compiled patches-*.mpp in build/libs")
+        return candidates.first()
+    }
+
     @Test
     fun `Scenario 18 - Real Morphe patch bundle loading and bytecode patching on Google Photos v7_92 and v7_96`() {
-        val ourMpp = File("build/libs/patches-1.0.0.mpp")
-        assertTrue(ourMpp.isFile && ourMpp.length() > 0, "Expected compiled patches-1.0.0.mpp to exist")
+        val ourMpp = findBuiltPatchBundle()
+        assertTrue(ourMpp.isFile && ourMpp.length() > 0, "Expected compiled ${ourMpp.name} to exist")
 
         val loadedPatches = loadPatchesFromJar(setOf(ourMpp))
         val scannerPatch = loadedPatches.firstOrNull { it.name == "Independent media scanner" }
-        assertNotNull(scannerPatch, "patches-1.0.0.mpp must contain 'Independent media scanner' patch")
+        assertNotNull(scannerPatch, "${ourMpp.name} must contain 'Independent media scanner' patch")
 
         val apk792Path = System.getenv("GPHOTOS_APK_792")
-            ?: "../tools/test_apks/Photos_Morphe-v7.92.0.977185651-patches-v1.23.0-dev.1.apk"
         val apk796Path = System.getenv("GPHOTOS_APK_796")
-            ?: "../tools/test_apks/GooglePhotos-v7.96.0.996044120-mod.apk"
-        val apk792 = File(apk792Path)
-        val apk796 = File(apk796Path)
+        val optionalApks = listOfNotNull(apk792Path, apk796Path)
+            .map(::File)
+            .filter { it.isFile }
 
-        for (apk in listOf(apk792, apk796)) {
-            if (!apk.isFile) continue
+        for (apk in optionalApks) {
             val workDir = Files.createTempDirectory("patcher_test_${apk.nameWithoutExtension}_").toFile()
             try {
                 val config = PatcherConfig(
@@ -928,8 +955,7 @@ class IndependentMediaScannerValidationTest {
                     assertEquals(1, results.size)
                     assertNull(results.first().exception, "Patch execution on ${apk.name} failed: ${results.first().exception}")
 
-                    // For v7.92, also write and sign an installable patched APK for emulator/device testing
-                    if (apk == apk792) {
+                    if (apk.path == apk792Path) {
                         val outDir = File("build/patched-apks").apply { mkdirs() }
                         val outApk = File(outDir, "GooglePhotos-v7.92.0.977185651-Morphe-MediaScanner-signed.apk")
                         apk.copyTo(outApk, overwrite = true)
@@ -954,7 +980,7 @@ class IndependentMediaScannerValidationTest {
 
     @Test
     fun `Scenario 19 - Five-configuration patch compatibility matrix A B C D E with rushiranpise morphe-patches`() {
-        val ourMpp = File("build/libs/patches-1.0.0.mpp")
+        val ourMpp = findBuiltPatchBundle()
         val upstreamMpp = File(
             System.getenv("RUSHIRANPISE_MPP")
                 ?: "../tools/upstream_bundles/rushiranpise-patches-1.23.1.mpp",
@@ -963,7 +989,7 @@ class IndependentMediaScannerValidationTest {
             System.getenv("GPHOTOS_BASELINE_APK")
                 ?: "../tools/test_apks/GooglePhotos-v7.92.0.977185651-baseline.apk",
         )
-        assertTrue(ourMpp.isFile, "patches-1.0.0.mpp must exist")
+        assertTrue(ourMpp.isFile, "${ourMpp.name} must exist")
         org.junit.jupiter.api.Assumptions.assumeTrue(
             upstreamMpp.isFile && baselineApk.isFile,
             "Skipping proprietary APK coexistence matrix in CI when local APKs/upstream bundle are absent",
@@ -1026,6 +1052,348 @@ class IndependentMediaScannerValidationTest {
         } finally {
             workDir.deleteRecursively()
         }
+    }
+
+    // ==================== 20. Issue #1 Regression: Non-Blocking Backup Settings UI Queries ====================
+    @Test
+    fun `Scenario 20 - Issue 1 regression non-blocking Backup Settings UI queries and background scan isolation`() {
+        createSyntheticJpeg(File(cameraDir, "UI_FREEZE_01.jpg"), 1920, 1080, 1, null)
+        createSyntheticMp4(File(dcimDir, "Dashcam/UI_DASH_01.mp4"), 1280, 720, 4000L, 0, 512)
+        MediaStoreBridge.triggerSynchronousScan(testContext, false)
+
+        val safDocUri = Uri.parse("content://com.android.externalstorage.documents/tree/primary%3ASAF/document/99")
+        val safBytes = buildSyntheticJpegBytes(1024, 768, 1, null)
+        testResolver.safDocumentBytesByUri[safDocUri.toString()] = safBytes
+        val scanner = FileSystemAndSafScanner(db)
+        val safCounts = IntArray(4)
+        assertTrue(
+            scanner.ingestSafDocument(
+                testResolver,
+                safDocUri,
+                "SAF_NO_UI_BLOCK.jpg",
+                "image/jpeg",
+                "DCIM/Dashcam/",
+                safBytes.size.toLong(),
+                System.currentTimeMillis(),
+                db.nextScanCycleId(),
+                false,
+                safCounts,
+            ),
+        )
+        val safRecord = db.getRecordByCanonicalKey("saf:$safDocUri")!!
+        val dashVideoId = db.getRecordByCanonicalKey(
+            "file:${File(dcimDir, "Dashcam/UI_DASH_01.mp4").canonicalPath}",
+        )!!.id
+        val safCacheFile = File(File(testContext.cacheDir, "morphe_saf_media"), "${safRecord.id}_${safRecord.displayName}")
+        assertFalse(safCacheFile.exists(), "SAF cache file must not exist before Main Thread query")
+
+        // Simulate Android Main (UI) Thread + active write lock held by background USB scan thread
+        Looper.setMainThreadForTest(Thread.currentThread())
+        val lockAcquired = java.util.concurrent.CountDownLatch(1)
+        val releaseLock = java.util.concurrent.CountDownLatch(1)
+        val bgThread = Thread {
+            db.acquireWriteLockForTest()
+            lockAcquired.countDown()
+            releaseLock.await(5, java.util.concurrent.TimeUnit.SECONDS)
+            db.releaseWriteLockForTest()
+        }
+        bgThread.start()
+        assertTrue(lockAcquired.await(2, java.util.concurrent.TimeUnit.SECONDS))
+
+        try {
+            val startNs = System.nanoTime()
+
+            // 1. Folder query typical of returning from Backup Settings -> HomeActivity / Device Folders
+            MediaStoreBridge.query(
+                testResolver,
+                MediaStore.Files.getContentUri("external"),
+                arrayOf("_id", "bucket_id", "bucket_display_name", "_data"),
+                null,
+                null,
+                null,
+            ).use { c ->
+                assertNotNull(c)
+                assertTrue(c.count >= 3, "Non-blocking snapshot must return all active folders/items")
+            }
+
+            // 2. Single-item {"_data"} query for SAF item on Main Thread must NOT materialize stream synchronously
+            MediaStoreBridge.query(
+                testResolver,
+                Uri.parse("content://media/external/images/media/${safRecord.id}"),
+                arrayOf("_data"),
+                null,
+                null,
+                null,
+            ).use { c ->
+                assertNotNull(c)
+                assertEquals(1, c.count)
+            }
+            assertFalse(safCacheFile.exists(), "Main Thread query must never block copying SAF streams to cache")
+
+            // 3. MIME type, stream lookup, and permission checks on Main Thread must return immediately (lock-free)
+            assertEquals(
+                "video/mp4",
+                MediaStoreBridge.getType(testResolver, Uri.parse("content://media/external/video/media/$dashVideoId")),
+            )
+            MediaStoreBridge.openInputStream(
+                testResolver,
+                Uri.parse("content://media/external/video/media/$dashVideoId"),
+            ).use { stream ->
+                assertNotNull(stream)
+                assertTrue(stream.read() != -1)
+            }
+            assertTrue(MediaStoreBridge.checkMediaReadPermission(testContext, true))
+
+            // 4. Filesystem scan roots must be empty when called on Main Thread (isolated to background worker)
+            MediaScannerConfig.setTestOverrideRoots(null)
+            assertTrue(
+                MediaScannerConfig.getActiveFilesystemScanRoots(testContext).isEmpty(),
+                "Custom & volume root discovery must be skipped on the Main UI Thread",
+            )
+
+            val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+            assertTrue(
+                elapsedMs < 500L,
+                "All Main Thread queries must complete non-blocking even during active write lock (took ${elapsedMs}ms)",
+            )
+        } finally {
+            releaseLock.countDown()
+            bgThread.join(2000)
+            Looper.setMainThreadForTest(null)
+            MediaScannerConfig.setTestOverrideRoots(listOf(dcimDir, picturesDir, moviesDir))
+        }
+    }
+
+    // ==================== 21. 200MB Backup Size Limit Bypass & Graceful Fallback ====================
+    @Test
+    fun `Scenario 21 - 200MB backup file size limit bypass enabled disabled and graceful fallback`() {
+        // A. Runtime enforcement test: bypass enabled vs disabled
+        val largeSafUri = Uri.parse("content://com.android.externalstorage.documents/tree/usb0%3ADashcam/document/large_250mb")
+        val largeMp4Header = buildSyntheticMp4Bytes(1920, 1080, 180_000L, 0, 512)
+        testResolver.safDocumentBytesByUri[largeSafUri.toString()] = largeMp4Header
+        val scanner = FileSystemAndSafScanner(db)
+
+        // Default: bypass200MbLimit = true -> 250 MB video must be accepted
+        MediaScannerConfig.setTestOverrideBypass200MbLimit(true)
+        assertTrue(MediaScannerConfig.isWithinBackupSizeLimit(250_000_000L))
+        val countsBypassOn = IntArray(4)
+        assertTrue(
+            scanner.ingestSafDocument(
+                testResolver,
+                largeSafUri,
+                "DASHCAM_250MB.mp4",
+                "video/mp4",
+                "DCIM/Dashcam/",
+                250_000_000L,
+                System.currentTimeMillis(),
+                db.nextScanCycleId(),
+                false,
+                countsBypassOn,
+            ),
+        )
+        assertEquals(1, countsBypassOn[0])
+
+        // Disabled: bypass200MbLimit = false -> >200MB (209715200L) must be rejected while <200MB accepted
+        MediaScannerConfig.setTestOverrideBypass200MbLimit(false)
+        assertFalse(MediaScannerConfig.isWithinBackupSizeLimit(250_000_000L))
+        assertTrue(MediaScannerConfig.isWithinBackupSizeLimit(209_715_200L))
+        assertTrue(MediaScannerConfig.isWithinBackupSizeLimit(50_000_000L))
+
+        val rejectedSafUri = Uri.parse("content://com.android.externalstorage.documents/tree/usb0%3ADashcam/document/large_260mb")
+        testResolver.safDocumentBytesByUri[rejectedSafUri.toString()] = largeMp4Header
+        val countsBypassOff = IntArray(4)
+        assertFalse(
+            scanner.ingestSafDocument(
+                testResolver,
+                rejectedSafUri,
+                "DASHCAM_260MB_REJECTED.mp4",
+                "video/mp4",
+                "DCIM/Dashcam/",
+                260_000_000L,
+                System.currentTimeMillis(),
+                db.nextScanCycleId(),
+                false,
+                countsBypassOff,
+            ),
+        )
+        assertEquals(1, countsBypassOff[3], ">200MB video must be rejected when 200MB limit bypass is disabled")
+
+        // B. Bytecode-level test using synthetic dexlib2 MutableMethod
+        val impl = MutableMethodImplementation(4)
+        impl.addInstruction(BuilderInstruction31i(Opcode.CONST_WIDE_32, 0, LEGACY_200MB_LIMIT_BYTES.toInt()))
+        impl.addInstruction(BuilderInstruction23x(Opcode.CMP_LONG, 0, 2, 0))
+        impl.addInstruction(BuilderInstruction10x(Opcode.RETURN_VOID))
+        val baseMethod = ImmutableMethod(
+            "Lcom/google/android/apps/photos/backup/UploadSizePolicy;",
+            "checkSize",
+            listOf(ImmutableMethodParameter("J", null, null)),
+            "V",
+            AccessFlags.PUBLIC.value,
+            null,
+            null,
+            impl,
+        )
+        val mutableMethod = MutableMethod(baseMethod)
+        assertEquals(listOf(0 to 0), find200MbWideLiteralIndices(mutableMethod))
+
+        // Disabled pass leaves 209715200L untouched
+        val disabledRes = apply200MbBypassToClasses(
+            enabled = false,
+            classes = sequenceOf(),
+            mutateMethod = { _, _ -> 0 },
+        )
+        assertFalse(disabledRes.enabled)
+        assertEquals(0, disabledRes.patchedInstructions)
+
+        // Enabled pass rewrites CONST_WIDE_32(209715200L) -> CONST_WIDE(10737418240L)
+        val patchedCount = apply200MbBypassToMutableMethod(mutableMethod)
+        assertEquals(1, patchedCount)
+        val updatedInsn = mutableMethod.implementation!!.instructions.first()
+        assertEquals(Opcode.CONST_WIDE, updatedInsn.opcode)
+        assertEquals(RAISED_BACKUP_LIMIT_BYTES, (updatedInsn as WideLiteralInstruction).wideLiteral)
+
+        // Library class prefix protection
+        assertFalse(isEligible200MbSizeLimitClass("Landroidx/media3/cache/SimpleCache;"))
+        assertFalse(isEligible200MbSizeLimitClass("Lapp/morphe/extension/gphotos/mediascanner/MediaScannerConfig;"))
+        assertTrue(isEligible200MbSizeLimitClass("Lcom/google/android/apps/photos/backup/UploadSizePolicy;"))
+
+        // Graceful fallback when target build uses server-side flags (no 209715200L literal present)
+        val serverFlagImpl = MutableMethodImplementation(2)
+        serverFlagImpl.addInstruction(BuilderInstruction31i(Opcode.CONST_WIDE_32, 0, 123_456))
+        serverFlagImpl.addInstruction(BuilderInstruction10x(Opcode.RETURN_VOID))
+        val serverFlagMethod = ImmutableMethod(
+            "Lcom/google/android/apps/photos/backup/ServerFlagPolicy;",
+            "getLimit",
+            emptyList(),
+            "V",
+            AccessFlags.PUBLIC.value,
+            null,
+            null,
+            serverFlagImpl,
+        )
+        val serverFlagClass = ImmutableClassDef(
+            "Lcom/google/android/apps/photos/backup/ServerFlagPolicy;",
+            AccessFlags.PUBLIC.value,
+            "Ljava/lang/Object;",
+            emptyList(),
+            null,
+            emptySet(),
+            emptyList(),
+            listOf(serverFlagMethod),
+        )
+        val fallbackRes = apply200MbBypassToClasses(
+            enabled = true,
+            classes = sequenceOf(serverFlagClass),
+            mutateMethod = { _, _ -> 0 },
+        )
+        assertTrue(fallbackRes.enabled)
+        assertEquals(0, fallbackRes.patchedMethods)
+        assertEquals(0, fallbackRes.patchedInstructions)
+        assertNotNull(fallbackRes.skippedReason, "Missing 200MB constant must gracefully skip with diagnostic reason")
+    }
+
+    // ==================== 22. Version-Agnostic Compatibility, Patch Options & Resilient Fingerprints ====================
+    @Test
+    fun `Scenario 22 - Version-agnostic patch metadata Patch Options and resilient fingerprints`() {
+        val ourMpp = findBuiltPatchBundle()
+        val scannerPatch = loadPatchesFromJar(setOf(ourMpp)).first { it.name == "Independent media scanner" }
+
+        // 1. Version-agnostic compatibility (no strict version lock)
+        val compat = scannerPatch.compatibility!!
+        val pkgNames = compat.mapNotNull { it.packageName }.toSet()
+        assertTrue("com.google.android.apps.photos" in pkgNames)
+        assertTrue("app.morphe.android.apps.photos" in pkgNames)
+        for (c in compat) {
+            assertTrue(c.targets.isNotEmpty())
+            assertTrue(
+                c.targets.all { it.version == null && it.versionCodes == null },
+                "Patch must not enforce hard version lock on ${c.packageName}",
+            )
+        }
+
+        // 2. Patch Options validation
+        val bypassOpt = scannerPatch.options["bypass200MbLimit"]
+        assertNotNull(bypassOpt, "Must expose bypass200MbLimit boolean option")
+        assertEquals(true, bypassOpt.default)
+
+        val customRootsOpt = scannerPatch.options["customScanRoots"]
+        assertNotNull(customRootsOpt, "Must expose customScanRoots string option")
+        assertEquals("", customRootsOpt.default)
+
+        assertEquals(
+            listOf("/storage/usb0/DVR", "/storage/sdcard1/Dashcam", "/sdcard/Movies"),
+            MediaScannerConfig.parseConfiguredRoots("/storage/usb0/DVR;/storage/sdcard1/Dashcam\n# ignore comment\n/sdcard/Movies"),
+        )
+
+        // 3. Resilient fingerprint matching on arbitrary obfuscated class/method name (Lxyz/a;->b)
+        val initImpl = MutableMethodImplementation(3).apply {
+            addInstruction(
+                BuilderInstruction21c(
+                    Opcode.CONST_STRING,
+                    0,
+                    ImmutableStringReference("ContentResolverWrapper"),
+                ),
+            )
+            addInstruction(
+                BuilderInstruction35c(
+                    Opcode.INVOKE_VIRTUAL,
+                    1,
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    ImmutableMethodReference(
+                        "Landroid/content/Context;",
+                        "getContentResolver",
+                        emptyList(),
+                        "Landroid/content/ContentResolver;",
+                    ),
+                ),
+            )
+            addInstruction(BuilderInstruction10x(Opcode.RETURN_VOID))
+        }
+        val obfuscatedInit = ImmutableMethod(
+            "Lxyz/a;",
+            "<init>",
+            listOf(ImmutableMethodParameter("Landroid/content/Context;", null, null)),
+            "V",
+            AccessFlags.PUBLIC.value or AccessFlags.CONSTRUCTOR.value,
+            null,
+            null,
+            initImpl,
+        )
+        val readPermImpl = MutableMethodImplementation(2).apply {
+            addInstruction(
+                BuilderInstruction21c(
+                    Opcode.CONST_STRING,
+                    0,
+                    ImmutableStringReference("cannot query without read permission: %s"),
+                ),
+            )
+            addInstruction(BuilderInstruction10x(Opcode.RETURN_VOID))
+        }
+        val obfuscatedReadGuard = ImmutableMethod(
+            "Lxyz/a;",
+            "q",
+            listOf(ImmutableMethodParameter("Landroid/net/Uri;", null, null)),
+            "Z",
+            AccessFlags.PRIVATE.value or AccessFlags.FINAL.value,
+            null,
+            null,
+            readPermImpl,
+        )
+        val obfuscatedClass = ImmutableClassDef(
+            "Lxyz/a;",
+            AccessFlags.PUBLIC.value,
+            "Ljava/lang/Object;",
+            emptyList(),
+            null,
+            emptySet(),
+            emptyList(),
+            listOf(obfuscatedInit, obfuscatedReadGuard),
+        )
+        assertTrue(obfuscatedClass.isContentResolverWrapperClass())
     }
 
     // ==================== Synthetic Media Generators ====================

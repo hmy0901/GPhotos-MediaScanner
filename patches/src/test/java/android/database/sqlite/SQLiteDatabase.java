@@ -62,7 +62,7 @@ public final class SQLiteDatabase {
         }
     }
 
-    public void execSQL(String sql) {
+    public synchronized void execSQL(String sql) {
         try (Statement st = conn.createStatement()) {
             st.execute(sql);
         } catch (SQLException e) {
@@ -70,7 +70,7 @@ public final class SQLiteDatabase {
         }
     }
 
-    public long insertWithOnConflict(
+    public synchronized long insertWithOnConflict(
             String table,
             String nullColumnHack,
             ContentValues initialValues,
@@ -101,7 +101,7 @@ public final class SQLiteDatabase {
         }
     }
 
-    public int update(
+    public synchronized int update(
             String table,
             ContentValues values,
             String whereClause,
@@ -129,7 +129,7 @@ public final class SQLiteDatabase {
         }
     }
 
-    public Cursor rawQuery(String sql, String[] selectionArgs) {
+    public synchronized Cursor rawQuery(String sql, String[] selectionArgs) {
         try (PreparedStatement ps = conn.prepareStatement(sql)) {
             if (selectionArgs != null) {
                 for (int i = 0; i < selectionArgs.length; i++) {
@@ -166,7 +166,7 @@ public final class SQLiteDatabase {
         }
     }
 
-    public void close() {
+    public synchronized void close() {
         open = false;
         try {
             conn.close();

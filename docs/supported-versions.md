@@ -1,15 +1,20 @@
 # Supported Google Photos Versions
 
-## 1. Explicitly Verified Versions
+## 1. Version-Agnostic Patch Compatibility (`v1.1.0+`)
 
-The `Independent media scanner` patch (`patches-1.0.0.mpp`) has been statically and dynamically verified against the following Google Photos releases:
+Starting in **`v1.1.0`**, `GPhotos-MediaScanner` declares **version-agnostic compatibility (`version = null`, zero hard version lock)** for both:
+- `com.google.android.apps.photos` (original Google Photos)
+- `app.morphe.android.apps.photos` (Morphe renamed coexistence package)
+
+All bytecode fingerprints use version-resilient structural signatures, Android framework calls, and string/constant anchors rather than hardcoded obfuscated class or method names. Optional hooks (such as hardcoded `209715200L` size-limit checks when a build uses server-side flags) fall back gracefully without failing the patch.
+
+### Primary Verified Baseline
 
 | Version Name | Version Code | Package Name(s) Supported | Target SDK / Min SDK | Supported ABIs | Verification Level |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **`7.92.0.977185651`** | `52372370` | `com.google.android.apps.photos`, `app.morphe.android.apps.photos` | `minSdk 24`, `targetSdk 37` | `arm64-v8a`, `armeabi-v7a`, `x86`, `x86_64` | Full static DEX analysis, 5-config bytecode patching (`A..E`), APK signing, and runtime validation |
+| **`7.92.0.977185651` (`7.92.x`)** | `52372370` | `com.google.android.apps.photos`, `app.morphe.android.apps.photos` | `minSdk 24`, `targetSdk 37` | `arm64-v8a`, `armeabi-v7a`, `x86`, `x86_64` | **Primary verified baseline** — physical **FYT L6315 UIS7862 (Android 10)** USB video discovery & cloud backup + API 29/35 emulators + 5-config matrix (`A..E`) |
 | **`7.96.0.996044120`** | `52514927` | `com.google.android.apps.photos`, `app.morphe.android.apps.photos` | `minSdk 24`, `targetSdk 37` | `arm64-v8a`, `armeabi-v7a`, `x86`, `x86_64` | Full static DEX analysis, combined bytecode patching, and fingerprint verification |
-| **`7.98.0.1001971222`** | `52589059` | `com.google.android.apps.photos`, `app.morphe.android.apps.photos` | `minSdk 24`, `targetSdk 37` | `arm64-v8a`, `armeabi-v7a`, `x86`, `x86_64` | Upstream `rushiranpise/morphe-patches` target compatibility alignment |
-| **Any Compatible `7.x` Version (`version = null`)** | Any | `com.google.android.apps.photos`, `app.morphe.android.apps.photos` | `minSdk 24+` | Universal | Structural & string-anchored fingerprints (`"ContentResolverWrapper"`, `"cannot query without read permission: %s"`, `HomeActivity.onStart`) |
+| **Any Compatible Version (`version = null`)** | Any | `com.google.android.apps.photos`, `app.morphe.android.apps.photos` | `minSdk 24+` | Universal | Structural & string-anchored fingerprints (`ContentResolverWrapper`, framework `Context.getContentResolver()`, `HomeActivity.onStart/onResume`, optional 200 MiB literal bypass) |
 
 ---
 

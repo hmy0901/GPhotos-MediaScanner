@@ -2,6 +2,27 @@
 
 All notable changes to **GPhotos-MediaScanner** are documented in this file.
 
+## [v1.1.0] - 2026-12-03
+
+### Fixed
+- **Resolved Issue #1 (Main-page freeze after changing Backup Folder Settings)**:
+  - Replaced coarse `synchronized` locks in `MediaScannerDatabase` with `ReentrantReadWriteLock` plus a lock-free `ConcurrentHashMap` / immutable UI snapshot cache (`queryMediaStoreNonBlocking`, `queryMediaStoreWithBundleNonBlocking`, `getActiveRecordByIdFast`).
+  - Moved `File.exists()` disk checks in `findMovedOrRenamedCandidate()` strictly outside all database locks.
+  - Added a 2-second permission cache (`MediaScannerConfig.PERMISSION_CACHE_TTL_MS`) to eliminate repeated `SharedPreferences` / Binder IPC on Main Thread permission queries.
+  - Isolated custom/volume filesystem root scanning (`getActiveFilesystemScanRoots`), initial scans, and SAF cache materialization away from the Main UI thread; debounced `HomeActivity.onStart()` resume scans (`30s` debounce + `1.5s` settle delay) and throttled background `ContentResolver.notifyChange` bursts (`5s`).
+
+### Added
+- **200MB Backup File Size Limit Bypass (`bypass200MbLimit` Patch Option, default `true`)**:
+  - Structural bytecode hook locates Dalvik `CONST_WIDE` / `CONST_WIDE_32` `209715200L` (`0xC800000L`, 200 MiB) size-threshold checks in comparison/getter/field-init contexts and raises them to 10 GiB (`10737418240L`), excluding library/extension prefixes.
+  - Enforces matching `209715200L` vs. 10 GiB size limits inside `FileSystemAndSafScanner` and `MediaScannerConfig.isWithinBackupSizeLimit()`.
+  - Gracefully skips the bytecode hook with a diagnostic log message (without failing the patch) if a target Google Photos build uses server-side flags instead of hardcoded literals.
+- **Custom Scan Folders Patch Option (`customScanRoots`, default `""`)**:
+  - Supports semicolon- or newline-separated custom directory paths injected into `MediaScannerConfig.getPatchConfiguredRoots()`.
+- **Version-Agnostic Patch Metadata & Hardened Fingerprints**:
+  - Removed pinned Google Photos `AppTarget` version locks in `IndependentMediaScannerPatch` (primary verified baseline: `7.92.0.977185651` / `7.92.x`), hardened framework/literal fingerprints with `onResume()` fallback and graceful permission-guard fallback, and added automated regression Scenarios 20–22.
+
+> **Preserved Pre-Release**: `release/patches-1.0.0.mpp` (`v1.0.0-beta.1`, SHA-256 `1a01459b8d9ceaade9ce3303269984588dcc6f9173b39dbbff4c3fe80024478e`) remains untouched in the repository and Git tag `v1.0.0-beta.1`.
+
 ## [v1.0.0-beta.1] - 2026-12-03
 
 ### Release Artifact (Preserved Tested Baseline)

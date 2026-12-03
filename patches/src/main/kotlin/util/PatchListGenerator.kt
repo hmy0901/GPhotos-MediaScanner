@@ -18,9 +18,9 @@ fun main() {
         File("build/libs/").listFiles { file ->
             val fileName = file.name
             !fileName.contains("javadoc") &&
-                    !fileName.contains("sources") &&
-                    fileName.endsWith(".mpp")
-        }!!.first()
+                !fileName.contains("sources") &&
+                fileName.endsWith(".mpp")
+        }!!.sortedByDescending { it.name }.first(),
     )
     val loadedPatches = loadPatchesFromJar(patchFiles)
     val patchClassLoader = URLClassLoader(patchFiles.map { it.toURI().toURL() }.toTypedArray())

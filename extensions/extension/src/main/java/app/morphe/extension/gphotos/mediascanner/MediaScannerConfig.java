@@ -8,6 +8,7 @@ import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
+import android.os.Looper;
 import android.os.Process;
 import android.os.storage.StorageManager;
 import android.os.storage.StorageVolume;
@@ -54,8 +55,11 @@ public final class MediaScannerConfig {
     public static final int MAX_SCAN_DEPTH = 16;
     public static final int MAX_FILES_PER_SCAN = 50000;
     public static final long MIN_VALID_FILE_SIZE_BYTES = 32L;
+    public static final long LEGACY_BACKUP_SIZE_LIMIT_BYTES = 209_715_200L; // 200 MiB (0xC800000L)
+    public static final long RAISED_BACKUP_SIZE_LIMIT_BYTES = 10_737_418_240L; // 10 GiB
     public static final long PARTIAL_WRITE_GRACE_MS = 1200L;
     public static final long DEFAULT_SCAN_INTERVAL_SEC = 45L;
+    public static final long PERMISSION_CACHE_TTL_MS = 2000L;
 
     public static final long SYNTHETIC_ID_BASE = 900_000_000L;
 
@@ -98,8 +102,29 @@ public final class MediaScannerConfig {
 
     private static volatile List<File> testOverrideRoots = null;
     private static volatile Boolean testOverridePermissionGranted = null;
+    private static volatile Boolean testOverrideBypass200MbLimit = null;
+
+    // Lightweight permission cache to avoid repeated SharedPreferences/Binder IPC on the UI thread
+    private static volatile boolean cachedStoragePermValue = false;
+    private static volatile long cachedStoragePermTimestampMs = 0L;
+    private static volatile boolean cachedSafPermValue = false;
+    private static volatile long cachedSafPermTimestampMs = 0L;
 
     private MediaScannerConfig() {
+    }
+
+    /**
+     * Overridden at patch time via the 'bypass200MbLimit' Patch Option when disabled.
+     */
+    public static boolean isBypass200MbLimitDefault() {
+        return true;
+    }
+
+    /**
+     * Overridden at patch time via the 'customScanRoots' Patch Option when configured.
+     */
+    public static String getPatchConfiguredRoots() {
+        return "";
     }
 
     public static void setTestOverrideRoots(List<File> roots) {
@@ -108,6 +133,62 @@ public final class MediaScannerConfig {
 
     public static void setTestOverridePermissionGranted(Boolean granted) {
         testOverridePermissionGranted = granted;
+        invalidatePermissionCache();
+    }
+
+    public static void setTestOverrideBypass200MbLimit(Boolean enabled) {
+        testOverrideBypass200MbLimit = enabled;
+    }
+
+    public static void invalidatePermissionCache() {
+        cachedStoragePermTimestampMs = 0L;
+        cachedSafPermTimestampMs = 0L;
+    }
+
+    public static boolean isBypass200MbLimitEnabled() {
+        Boolean override = testOverrideBypass200MbLimit;
+        return override != null ? override.booleanValue() : isBypass200MbLimitDefault();
+    }
+
+    public static boolean isWithinBackupSizeLimit(long sizeBytes) {
+        if (sizeBytes < MIN_VALID_FILE_SIZE_BYTES) {
+            return false;
+        }
+        long maxLimit = isBypass200MbLimitEnabled()
+                ? RAISED_BACKUP_SIZE_LIMIT_BYTES
+                : LEGACY_BACKUP_SIZE_LIMIT_BYTES;
+        return sizeBytes <= maxLimit;
+    }
+
+    /**
+     * Parses semicolon- or newline-separated absolute directory paths while ignoring comments.
+     */
+    public static List<String> parseConfiguredRoots(String raw) {
+        if (TextUtils.isEmpty(raw)) {
+            return Collections.emptyList();
+        }
+        Set<String> result = new LinkedHashSet<>();
+        String[] tokens = raw.split("[;\r\n]+");
+        for (String token : tokens) {
+            if (token == null) continue;
+            String trimmed = token.trim();
+            if (!trimmed.isEmpty() && !trimmed.startsWith("#")) {
+                result.add(trimmed);
+            }
+        }
+        return new ArrayList<>(result);
+    }
+
+    /**
+     * Returns true when invoked on Android's Main (UI) thread.
+     */
+    public static boolean isMainThread() {
+        try {
+            Looper mainLooper = Looper.getMainLooper();
+            return mainLooper != null && mainLooper.getThread() == Thread.currentThread();
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     public static String getExtensionLower(String fileName) {
@@ -265,6 +346,18 @@ public final class MediaScannerConfig {
         if (context == null) {
             return false;
         }
+        long now = System.currentTimeMillis();
+        if (cachedStoragePermTimestampMs > 0L
+                && (now - cachedStoragePermTimestampMs) < PERMISSION_CACHE_TTL_MS) {
+            return cachedStoragePermValue;
+        }
+        boolean granted = computeStorageRuntimePermission(context);
+        cachedStoragePermValue = granted;
+        cachedStoragePermTimestampMs = now;
+        return granted;
+    }
+
+    private static boolean computeStorageRuntimePermission(Context context) {
         try {
             SharedPreferences prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
             if (prefs.getBoolean(KEY_SIMULATE_PERMISSION_LOSS, false)) {
@@ -308,6 +401,18 @@ public final class MediaScannerConfig {
             return false;
         }
         if (context == null) return false;
+        long now = System.currentTimeMillis();
+        if (cachedSafPermTimestampMs > 0L
+                && (now - cachedSafPermTimestampMs) < PERMISSION_CACHE_TTL_MS) {
+            return cachedSafPermValue;
+        }
+        boolean granted = computeSafPersistedPermissions(context);
+        cachedSafPermValue = granted;
+        cachedSafPermTimestampMs = now;
+        return granted;
+    }
+
+    private static boolean computeSafPersistedPermissions(Context context) {
         try {
             SharedPreferences prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
             if (prefs.getBoolean(KEY_SIMULATE_PERMISSION_LOSS, false)) {
@@ -391,6 +496,7 @@ public final class MediaScannerConfig {
         }
         uris.add(treeUri.toString());
         prefs.edit().putString(KEY_CUSTOM_SAF_URIS, TextUtils.join("\n", uris)).apply();
+        invalidatePermissionCache();
     }
 
     private static List<String> getCustomRootStrings(SharedPreferences prefs) {
@@ -410,6 +516,8 @@ public final class MediaScannerConfig {
 
     /**
      * Resolves all active filesystem directories to scan when storage access is available.
+     * Isolated strictly from the Main (UI) thread so Backup Settings / UI components never trigger
+     * blocking volume probes or custom directory I/O.
      */
     public static List<File> getActiveFilesystemScanRoots(Context context) {
         List<File> override = testOverrideRoots;
@@ -418,6 +526,10 @@ public final class MediaScannerConfig {
                 return Collections.emptyList();
             }
             return new ArrayList<>(override);
+        }
+
+        if (isMainThread()) {
+            return Collections.emptyList();
         }
 
         if (!hasStorageRuntimePermission(context)) {
@@ -443,7 +555,12 @@ public final class MediaScannerConfig {
         } catch (Throwable ignored) {
         }
 
-        // 3. App-specific external media directories (accessible even under scoped storage)
+        // 3. Patch-configured custom scan roots (Patch Option: customScanRoots)
+        for (String customPath : parseConfiguredRoots(getPatchConfiguredRoots())) {
+            addIfDirectory(roots, seenPaths, new File(customPath));
+        }
+
+        // 4. App-specific external media directories (accessible even under scoped storage)
         if (context != null) {
             try {
                 File[] mediaDirs = context.getExternalMediaDirs();
@@ -455,7 +572,7 @@ public final class MediaScannerConfig {
             } catch (Throwable ignored) {
             }
 
-            // 4. Custom user-configured roots from SharedPreferences and optional config file
+            // 5. Custom user-configured roots from SharedPreferences and optional config file
             try {
                 SharedPreferences prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
                 for (String customPath : getCustomRootStrings(prefs)) {

@@ -19,6 +19,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Independent Media Scanner engine performing:
@@ -113,6 +114,9 @@ public final class FileSystemAndSafScanner {
         }
     }
 
+    private static final long MIN_NOTIFY_INTERVAL_MS = 5000L;
+    private static final AtomicLong LAST_NOTIFY_MS = new AtomicLong(0L);
+
     private final MediaScannerDatabase db;
 
     public FileSystemAndSafScanner(MediaScannerDatabase db) {
@@ -124,6 +128,19 @@ public final class FileSystemAndSafScanner {
      * accessible filesystem scan roots, and persisted SAF document trees.
      */
     public synchronized ScanSummary runScan(Context context, ContentResolver rawResolver, boolean forceFullMetadata) {
+        return runScan(context, rawResolver, forceFullMetadata, false);
+    }
+
+    public synchronized ScanSummary runScan(
+            Context context,
+            ContentResolver rawResolver,
+            boolean forceFullMetadata,
+            boolean bypassNotifyThrottle
+    ) {
+        if (MediaScannerConfig.isMainThread() && MediaStoreBridge.isAutoBackgroundScanEnabled()) {
+            Log.w(MediaScannerConfig.TAG, "Refusing blocking media scan on Main Thread", null);
+            return null;
+        }
         long startNs = System.nanoTime();
         long scanId = db.nextScanCycleId();
 
@@ -268,7 +285,11 @@ public final class FileSystemAndSafScanner {
         // Step 4: Notify Google Photos ContentObservers when changes occurred
         Log.i(MediaScannerConfig.TAG, "Completed " + summary);
         if (summary.hasChanges() && rawResolver != null) {
-            notifyMediaStoreObservers(rawResolver);
+            if (bypassNotifyThrottle) {
+                notifyMediaStoreObserversNow(rawResolver);
+            } else {
+                notifyMediaStoreObservers(rawResolver);
+            }
         }
 
         return summary;
@@ -306,7 +327,7 @@ public final class FileSystemAndSafScanner {
             if (countsOut != null) countsOut[3]++;
             return false;
         }
-        if (sizeBytes >= 0 && sizeBytes < MediaScannerConfig.MIN_VALID_FILE_SIZE_BYTES) {
+        if (sizeBytes >= 0 && !MediaScannerConfig.isWithinBackupSizeLimit(sizeBytes)) {
             if (countsOut != null) countsOut[3]++;
             return false;
         }
@@ -518,7 +539,7 @@ public final class FileSystemAndSafScanner {
             }
 
             long size = child.length();
-            if (size < MediaScannerConfig.MIN_VALID_FILE_SIZE_BYTES) {
+            if (!MediaScannerConfig.isWithinBackupSizeLimit(size)) {
                 invalidCounter[0]++;
                 continue;
             }
@@ -763,6 +784,15 @@ public final class FileSystemAndSafScanner {
     }
 
     private static void notifyMediaStoreObservers(ContentResolver resolver) {
+        long now = System.currentTimeMillis();
+        long prev = LAST_NOTIFY_MS.get();
+        if (now - prev < MIN_NOTIFY_INTERVAL_MS || !LAST_NOTIFY_MS.compareAndSet(prev, now)) {
+            return;
+        }
+        notifyMediaStoreObserversNow(resolver);
+    }
+
+    private static void notifyMediaStoreObserversNow(ContentResolver resolver) {
         try {
             resolver.notifyChange(MediaStore.Files.getContentUri("external"), null);
             resolver.notifyChange(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, null);

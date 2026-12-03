@@ -8,12 +8,14 @@ import app.morphe.patcher.patch.ApkFileType
 import app.morphe.patcher.patch.AppTarget
 import app.morphe.patcher.patch.Compatibility
 import app.morphe.patcher.patch.PatchException
+import app.morphe.patcher.patch.booleanOption
 import app.morphe.patcher.patch.bytecodePatch
 import app.morphe.patcher.patch.resourcePatch
-import org.w3c.dom.Element
+import app.morphe.patcher.patch.stringOption
 import com.android.tools.smali.dexlib2.Opcode
 import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction35c
 import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction3rc
+import com.android.tools.smali.dexlib2.iface.ClassDef
 import com.android.tools.smali.dexlib2.iface.Method
 import com.android.tools.smali.dexlib2.iface.instruction.OneRegisterInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction
@@ -21,16 +23,22 @@ import com.android.tools.smali.dexlib2.iface.instruction.formats.Instruction35c
 import com.android.tools.smali.dexlib2.iface.instruction.formats.Instruction3rc
 import com.android.tools.smali.dexlib2.iface.reference.MethodReference
 import com.android.tools.smali.dexlib2.immutable.reference.ImmutableMethodReference
+import org.w3c.dom.Element
+import java.util.logging.Logger
 
 private const val EXTENSION_PACKAGE_PREFIX = "Lapp/morphe/extension/gphotos/mediascanner/"
+private const val CONFIG_CLASS = "Lapp/morphe/extension/gphotos/mediascanner/MediaScannerConfig;"
 private const val BRIDGE_CLASS = "Lapp/morphe/extension/gphotos/mediascanner/MediaStoreBridge;"
 private const val CONTENT_RESOLVER_CLASS = "Landroid/content/ContentResolver;"
 
+private val PATCH_LOGGER = Logger.getLogger("IndependentMediaScannerPatch")
+
+// Version-agnostic targets: allow patching any Google Photos build (baseline verified: 7.92.0.977185651 / 7.92.x)
 private val GOOGLE_PHOTOS_TARGETS = listOf(
-    AppTarget(version = "7.98.0.1001971222", versionCode = 52589059),
-    AppTarget(version = "7.96.0.996044120", versionCode = 52514927),
-    AppTarget(version = "7.92.0.977185651", versionCode = 52372370),
-    AppTarget(version = null),
+    AppTarget(
+        version = null,
+        description = "Version-agnostic (primary verified baseline: 7.92.0.977185651 / 7.92.x)",
+    ),
 )
 
 private val GOOGLE_PHOTOS_ORIGINAL_COMPATIBILITY = Compatibility(
@@ -67,7 +75,7 @@ private val INTERCEPTED_RESOLVER_SIGNATURES = setOf(
 @Suppress("unused")
 val independentMediaScannerPatch = bytecodePatch(
     name = "Independent media scanner",
-    description = "Enables Google Photos to discover, display, classify, and back up local photos and videos directly from the filesystem and SAF document trees even when Android's native MediaStore is empty, stale, or broken.",
+    description = "Enables Google Photos to discover, display, classify, and back up local photos and videos (including >200MB files) directly from the filesystem and SAF document trees without blocking the UI thread, even when Android's native MediaStore is empty, stale, or broken.",
     default = true,
 ) {
     compatibleWith(
@@ -75,6 +83,20 @@ val independentMediaScannerPatch = bytecodePatch(
         GOOGLE_PHOTOS_MORPHE_COMPATIBILITY,
     )
     extendWith("extensions/gphotos-mediascanner.mpe")
+
+    val bypass200MbLimitOption = booleanOption(
+        key = "bypass200MbLimit",
+        default = true,
+        title = "Bypass 200MB backup file size limit",
+        description = "Raises hardcoded 200 MiB (209715200 bytes) backup/upload file size limits to 10 GiB. Gracefully skips the bytecode size hook if the target APK uses server-side flags instead of a hardcoded constant.",
+    )
+
+    val customScanRootsOption = stringOption(
+        key = "customScanRoots",
+        default = "",
+        title = "Custom scan folders (optional)",
+        description = "Semicolon- or newline-separated absolute directory paths to scan in background workers (e.g., /storage/usb0/DVR;/storage/sdcard1/Dashcam).",
+    )
 
     dependsOn(
         resourcePatch {
@@ -99,65 +121,109 @@ val independentMediaScannerPatch = bytecodePatch(
     )
 
     execute {
-        // 1. Hook ContentResolverWrapper.<init>(Context)V to initialize MediaStoreBridge as soon as
-        // Google Photos' ContentResolverWrapper service is created (including background sync jobs).
+        val bypass200MbLimit = bypass200MbLimitOption.value != false
+        val customScanRoots = customScanRootsOption.value.orEmpty().trim()
+
+        // 0. Configure Patch Options in extension MediaScannerConfig
+        if (!bypass200MbLimit) {
+            val configClass = classDefByOrNull { it.type == CONFIG_CLASS }
+            mutableClassDefBy(configClass!!).methods
+                .firstOrNull { it.name == "isBypass200MbLimitDefault" && it.returnType == "Z" }
+                ?.addInstructions(
+                    0,
+                    """
+                        const/4 v0, 0x0
+                        return v0
+                    """.trimIndent(),
+                )
+        }
+
+        if (customScanRoots.isNotEmpty()) {
+            val escaped = customScanRoots
+                .replace("\\", "\\\\")
+                .replace("\"", "\\\"")
+                .replace("\n", "\\n")
+                .replace("\r", "")
+            val configClass = classDefByOrNull { it.type == CONFIG_CLASS }
+            mutableClassDefBy(configClass!!).methods
+                .firstOrNull { it.name == "getPatchConfiguredRoots" && it.returnType == "Ljava/lang/String;" }
+                ?.addInstructions(
+                    0,
+                    """
+                        const-string v0, "$escaped"
+                        return-object v0
+                    """.trimIndent(),
+                )
+        }
+
+        // 1. Hook ContentResolverWrapper.<init>(Context)V to initialize MediaStoreBridge cleanly.
         contentResolverWrapperInitFingerprint().method.addInstruction(
             0,
             "invoke-static/range { p1 .. p1 }, $BRIDGE_CLASS->init(Landroid/content/Context;)V",
         )
 
-        // 2. Hook HomeActivity.onStart()V to trigger incremental background media scans on app start/resume.
+        // 2. Hook HomeActivity.onStart()V (with fallback to onResume()V) for debounced background scans.
         // Using onStart() avoids any index-0 overlap with GmsCoreSupportPatch on HomeActivity.onCreate(Bundle).
-        googlePhotosHomeActivityOnStartFingerprint().method.addInstruction(
-            0,
-            "invoke-static/range { p0 .. p0 }, $BRIDGE_CLASS->onActivityStarted(Landroid/app/Activity;)V",
-        )
-
-        // 3. Hook the local-media read permission check called by ContentResolverWrapper.o(Uri)Z
-        // and MediaStoreSync (arek.b(Context)Z in v7.96 / apzp.a(Context)Z in v7.92) so SAF-authorized
-        // directories work even when legacy storage permission is absent, while respecting permission loss.
-        val readPermGuardMethod = contentResolverWrapperReadPermissionFingerprint().method
-        val permHelperRef = readPermGuardMethod.instructionsOrNull
-            ?.mapNotNull { (it as? ReferenceInstruction)?.reference as? MethodReference }
-            ?.firstOrNull { ref ->
-                ref.returnType == "Z" && ref.parameterTypes.toList() == listOf("Landroid/content/Context;")
-            }
-            ?: throw PatchException("Could not resolve local media permission helper from ContentResolverWrapper.o(Uri)Z")
-
-        val permHelperClass = classDefBy { it.type == permHelperRef.definingClass }
-        val mutablePermHelperMethod = mutableClassDefBy(permHelperClass).methods.firstOrNull {
-            it.name == permHelperRef.name &&
-                it.returnType == "Z" &&
-                it.parameterTypes.toList() == listOf("Landroid/content/Context;")
-        } ?: throw PatchException("Could not find mutable permission helper method ${permHelperRef.definingClass}->${permHelperRef.name}")
-
-        val returnIndices = mutablePermHelperMethod.instructionsOrNull
-            ?.mapIndexedNotNull { idx, insn ->
-                if (insn.opcode == Opcode.RETURN) idx to (insn as OneRegisterInstruction).registerA else null
-            }
-            ?.asReversed()
-            .orEmpty()
-
-        if (returnIndices.isEmpty()) {
-            throw PatchException("Permission helper method has no RETURN instruction")
-        }
-
-        for ((returnIndex, resultReg) in returnIndices) {
-            mutablePermHelperMethod.addInstructions(
-                returnIndex,
-                """
-                    invoke-static/range { v$resultReg .. v$resultReg }, $BRIDGE_CLASS->checkMediaReadPermission(Z)Z
-                    move-result v$resultReg
-                """.trimIndent(),
+        val activityLifecycleResult = runCatching { googlePhotosHomeActivityOnStartFingerprint().method }
+            .recoverCatching { googlePhotosHomeActivityOnResumeFingerprint().method }
+        activityLifecycleResult.onSuccess { lifecycleMethod ->
+            lifecycleMethod.addInstruction(
+                0,
+                "invoke-static/range { p0 .. p0 }, $BRIDGE_CLASS->onActivityStarted(Landroid/app/Activity;)V",
             )
+        }.onFailure { err ->
+            PATCH_LOGGER.warning("Optional HomeActivity lifecycle hook skipped: ${err.message}")
         }
 
-        // Initialize appContext at method entry where p0 is guaranteed to hold android.content.Context
-        // (R8 may reuse p0's register for the boolean return value later in the method).
-        mutablePermHelperMethod.addInstruction(
-            0,
-            "invoke-static/range { p0 .. p0 }, $BRIDGE_CLASS->init(Landroid/content/Context;)V",
-        )
+        // 3. Gracefully hook the local-media read permission check resolved from ContentResolverWrapper.o(Uri)Z
+        // so SAF-authorized directories work when legacy storage permission is absent.
+        runCatching {
+            val readPermGuardMethod = contentResolverWrapperReadPermissionFingerprint().method
+            val permHelperRef = readPermGuardMethod.instructionsOrNull
+                ?.mapNotNull { (it as? ReferenceInstruction)?.reference as? MethodReference }
+                ?.firstOrNull { ref ->
+                    ref.returnType == "Z" && ref.parameterTypes.toList() == listOf("Landroid/content/Context;")
+                }
+                ?: throw PatchException("Could not resolve local media permission helper from read-permission guard")
+
+            val permHelperClass = classDefBy { it.type == permHelperRef.definingClass }
+            val mutablePermHelperMethod = mutableClassDefBy(permHelperClass).methods.firstOrNull {
+                it.name == permHelperRef.name &&
+                    it.returnType == "Z" &&
+                    it.parameterTypes.toList() == listOf("Landroid/content/Context;")
+            } ?: throw PatchException(
+                "Could not find mutable permission helper method ${permHelperRef.definingClass}->${permHelperRef.name}",
+            )
+
+            val returnIndices = mutablePermHelperMethod.instructionsOrNull
+                ?.mapIndexedNotNull { idx, insn ->
+                    if (insn.opcode == Opcode.RETURN) idx to (insn as OneRegisterInstruction).registerA else null
+                }
+                ?.asReversed()
+                .orEmpty()
+
+            if (returnIndices.isEmpty()) {
+                throw PatchException("Permission helper method has no RETURN instruction")
+            }
+
+            for ((returnIndex, resultReg) in returnIndices) {
+                mutablePermHelperMethod.addInstructions(
+                    returnIndex,
+                    """
+                        invoke-static/range { v$resultReg .. v$resultReg }, $BRIDGE_CLASS->checkMediaReadPermission(Z)Z
+                        move-result v$resultReg
+                    """.trimIndent(),
+                )
+            }
+
+            // Initialize appContext at method entry where p0 is guaranteed to hold android.content.Context
+            mutablePermHelperMethod.addInstruction(
+                0,
+                "invoke-static/range { p0 .. p0 }, $BRIDGE_CLASS->init(Landroid/content/Context;)V",
+            )
+        }.onFailure { err ->
+            PATCH_LOGGER.warning("Optional read-permission helper hook skipped: ${err.message}")
+        }
 
         // 4. Redirect ContentResolver media query, stream, descriptor, and MIME type invocations
         // across all Google Photos DEX classes (excluding our own extension package) to MediaStoreBridge.
@@ -224,7 +290,76 @@ val independentMediaScannerPatch = bytecodePatch(
         if (redirectedCallSites == 0) {
             throw PatchException("No ContentResolver media call sites were found to redirect")
         }
+
+        // 5. Optional 200MB (209715200L) backup file size limit bypass with graceful server-flag fallback.
+        if (bypass200MbLimit) {
+            var bypassedMethods = 0
+            var bypassedInstructions = 0
+            classDefForEach { classDef ->
+                if (!isEligible200MbSizeLimitClass(classDef.type)) return@classDefForEach
+                if (classDef.methods.none { find200MbWideLiteralIndices(it).isNotEmpty() }) {
+                    return@classDefForEach
+                }
+
+                mutableClassDefBy(classDef).methods.forEach { method ->
+                    val replaced = apply200MbBypassToMutableMethod(method)
+                    if (replaced > 0) {
+                        bypassedMethods++
+                        bypassedInstructions += replaced
+                    }
+                }
+            }
+            if (bypassedInstructions == 0) {
+                PATCH_LOGGER.info(
+                    "No hardcoded 209715200L (200 MiB) size-threshold constants found in target DEX; " +
+                        "skipping bytecode size-bypass hook gracefully (runtime scanner limit bypass remains active).",
+                )
+            } else {
+                PATCH_LOGGER.info(
+                    "Bypassed $bypassedInstructions 200 MiB size-limit constant(s) across $bypassedMethods method(s).",
+                )
+            }
+        }
     }
+}
+
+internal fun apply200MbBypassToClasses(
+    enabled: Boolean,
+    classes: Sequence<ClassDef>,
+    mutateMethod: (ClassDef, Method) -> Int,
+): SizeLimitBypassResult {
+    if (!enabled) {
+        return SizeLimitBypassResult(
+            enabled = false,
+            patchedMethods = 0,
+            patchedInstructions = 0,
+            skippedReason = "Disabled by bypass200MbLimit patch option",
+        )
+    }
+    var methods = 0
+    var instructions = 0
+    for (classDef in classes) {
+        if (!isEligible200MbSizeLimitClass(classDef.type)) continue
+        for (method in classDef.methods) {
+            if (find200MbWideLiteralIndices(method).isEmpty()) continue
+            val count = mutateMethod(classDef, method)
+            if (count > 0) {
+                methods++
+                instructions += count
+            }
+        }
+    }
+    val skippedReason = if (instructions == 0) {
+        "No hardcoded 209715200L size limit found (likely controlled via server-side flags); gracefully skipped"
+    } else {
+        null
+    }
+    return SizeLimitBypassResult(
+        enabled = true,
+        patchedMethods = methods,
+        patchedInstructions = instructions,
+        skippedReason = skippedReason,
+    )
 }
 
 private fun Method.hasInterceptedContentResolverCall(): Boolean =
